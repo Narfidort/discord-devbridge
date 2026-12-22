@@ -1,0 +1,31 @@
+[project]
+name = "discord-devbridge"
+version = "0.1.0"
+description = "Smartphone-driven Discord control plane for an always-on AI coding agent (Antigravity CLI / agy)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27.0",
+    "websockets>=13.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+devbridge = "devbridge.bridge:main"
+bg-task = "devbridge.bg_jobs:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["devbridge"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

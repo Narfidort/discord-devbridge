@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# bg-task: launch / list / tail / kill detached background jobs linked to a Discord channel.
+#
+# Works from a repository checkout without installing the package:
+#   1. <repo>/.venv/bin/python  (created by `uv sync`)
+#   2. `uv run` against the repository
+#   3. system python3 with PYTHONPATH=<repo>
+#
+# You may symlink this file onto PATH, e.g.:
+#   sudo ln -s "$(pwd)/bin/bg-task" /usr/local/bin/bg-task
+set -euo pipefail
+
+src="${BASH_SOURCE[0]}"
+# Resolve symlinks so the repository root is found even when called via /usr/local/bin.
+while [ -L "$src" ]; do
+  dir="$(cd -P "$(dirname "$src")" && pwd)"
+  src="$(readlink "$src")"
+  [[ "$src" != /* ]] && src="$dir/$src"
+done
+REPO_DIR="$(cd -P "$(dirname "$src")/.." && pwd)"
+
+export PYTHONUTF8=1
+export PYTHONIOENCODING=utf-8
+
+if [ -x "$REPO_DIR/.venv/bin/python" ]; then
+  exec env PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}" "$REPO_DIR/.venv/bin/python" -m devbridge.bg_jobs "$@"
+elif command -v uv >/dev/null 2>&1; then
+  exec uv run --quiet --project "$REPO_DIR" python -m devbridge.bg_jobs "$@"
+else
+  exec env PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m devbridge.bg_jobs "$@"
+fi

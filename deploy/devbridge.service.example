@@ -1,0 +1,36 @@
+# /etc/systemd/system/devbridge.service
+#
+# Example systemd unit for discord-devbridge.
+# Replace <user>, <group> and /opt/discord-devbridge with your values, then:
+#   sudo cp deploy/devbridge.service.example /etc/systemd/system/devbridge.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now devbridge
+#
+# devbridge exits with code 42 to reload itself after its own code changes;
+# `Restart=always` brings it back within a few seconds.
+# To stop it permanently from Discord, use `!stop` (creates <state>/bridge.stop).
+
+[Unit]
+Description=Discord DevBridge (smartphone control plane for an AI coding agent)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<user>
+Group=<group>
+WorkingDirectory=/opt/discord-devbridge
+Environment=PYTHONUTF8=1
+Environment=PYTHONIOENCODING=utf-8
+# agy, uv, claude, bg-task and your worker command must be on PATH
+Environment=PATH=/home/<user>/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/<user>/.local/bin/uv run --no-sync python -m devbridge.bridge serve
+Restart=always
+RestartSec=3
+# Hardening (adjust to what your agent needs to touch).
+# NoNewPrivileges=true also blocks `sudo` for the agent - remove it if that is required.
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
