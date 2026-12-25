@@ -31,19 +31,27 @@ def _layout(state_files, deploy="logs-ch", glob=None):
     state_files["layout"].write_text(json.dumps({"channels": chans}))
 
 
-def test_submit_notifies_target_and_logs(state_files):
+def test_submit_routes_plain_to_ops_log_only(state_files):
     _layout(state_files, glob=GLOBAL_CH)
     rec = Recorder()
-    req = RQ.submit_request("global", "bg-task に --tag を追加", "proj-a の集計で使いたい", domain_tag="bg-task",
-                            origin=ORIGIN, notifier=rec, now=1000.0)
+    req = RQ.submit_request(
+        "global", "bg-task に --tag を追加", "proj-a 集計用",
+        domain_tag="bg-task", kind="change", code="bg_tag_flag", severity="normal",
+        payload={"flag": "--tag"}, origin=ORIGIN, notifier=rec, now=1000.0,
+    )
     assert req["id"] == "REQ-001" and req["status"] == "pending" and req["from_domain"] == "proj-a"
-    assert [c for c, _ in rec.sent] == [GLOBAL_CH, "logs-ch"]
+    assert req["kind"] == "change" and req["code"] == "bg_tag_flag" and req["payload"] == {"flag": "--tag"}
+    # Plain AI-to-AI events never spam #global or domain chat channels; only ops/deploy log.
+    assert [c for c, _ in rec.sent] == ["logs-ch"]
     card = rec.sent[0][1]
-    assert "通達 REQ-001" in card and "`bg-task`" in card and f"<#{PROJ_A_CH}>" in card
+    assert "`REQ-001`" in card and "[normal/change:bg_tag_flag]" in card and "`bg-task`" in card
     assert len(card) < 600
-    req2 = RQ.submit_request("proj-b", "t", "b", origin=ORIGIN, notifier=rec)
+    # Dedicated "ops" channel takes precedence over "deploy".
+    state_files["layout"].write_text(json.dumps({"channels": {"ops": "ops-ch", "deploy": "logs-ch", "global": GLOBAL_CH}}))
+    req2 = RQ.submit_request("proj-b", "t", kind="incident", code="oom", severity="high", origin=ORIGIN, notifier=rec)
     assert req2["id"] == "REQ-002"
-    assert rec.sent[2][0] == PROJ_B_CH  # representative channel = first channel of the domain
+    assert rec.sent[1][0] == "ops-ch"
+    assert "[high/incident:oom]" in rec.sent[1][1]
 
 
 def test_submit_unknown_domain_and_no_notify(state_files):
@@ -68,19 +76,25 @@ def test_resolve_and_reject_flow(state_files):
     rec = Recorder()
     r1 = RQ.submit_request("global", "A", "a", origin=ORIGIN, notifier=None)
     r2 = RQ.submit_request("global", "B", "b", origin=ORIGIN, notifier=None)
+    r3 = RQ.submit_request("global", "C", "c", scope_paths=["/srv/x"], origin=ORIGIN, notifier=None)
     closer = {"channel_id": GLOBAL_CH, "channel_name": "#global", "domain": "global"}
     done = RQ.close_request(r1["id"], "resolved", "対応しました", closer=closer, notifier=rec)
     assert done["status"] == "resolved" and done["closed_by_domain"] == "global"
-    assert [c for c, _ in rec.sent] == [PROJ_A_CH, "logs-ch"]
-    assert "REQ-001 対応完了" in rec.sent[0][1]
+    # Plain requests close quietly to ops/deploy log only (no human chat spam)
+    assert [c for c, _ in rec.sent] == ["logs-ch"]
+    assert "`REQ-001` [resolved]" in rec.sent[0][1]
     RQ.close_request("req-002", "rejected", "スコープ外", closer=closer, notifier=rec)
-    assert "REQ-002 却下" in rec.sent[2][1]
+    assert [c for c, _ in rec.sent] == ["logs-ch", "logs-ch"]
+    assert "`REQ-002` [rejected]" in rec.sent[1][1]
+    # Approval requests DO notify the requesting channel on close
+    RQ.close_request(r3["id"], "resolved", "approved", closer=closer, notifier=rec)
+    assert [c for c, _ in rec.sent[-2:]] == [PROJ_A_CH, "logs-ch"]
     with pytest.raises(RuntimeError):
         RQ.close_request(r1["id"], "rejected", "again", closer=closer)
     with pytest.raises(KeyError):
         RQ.close_request("REQ-404", "resolved", "x", closer=closer)
     assert RQ.list_requests() == []
-    assert len(RQ.list_requests(include_closed=True)) == 2
+    assert len(RQ.list_requests(include_closed=True)) == 3
 
 
 def test_list_filters_and_summaries(state_files):
@@ -143,6 +157,18 @@ def test_cli_submit_list_resolve(tmp_path):
     assert r.returncode == 0, r.stderr
     r = run("show", "REQ-002")
     assert "承認スコープ: protected_write" in r.stdout
+    # Structured incident without --body
+    r = run("submit", "--to", "global", "--kind", "incident", "--code", "bg_cgroup_kill",
+            "--severity", "high", "--title", "bg workers killed on restart",
+            "--data", '{"killed": 6, "rc": 42}', "--no-notify")
+    assert r.returncode == 0, r.stderr
+    r = run("show", "REQ-003")
+    assert "[high/incident:bg_cgroup_kill]" in r.stdout and '"killed":6' in r.stdout
+    # Invalid JSON --data or unknown kind rejected
+    r = run("submit", "--to", "global", "--title", "t", "--data", "not-json", "--no-notify")
+    assert r.returncode == 2
+    r = run("submit", "--to", "global", "--title", "t", "--kind", "bogus", "--no-notify")
+    assert r.returncode == 2
     r = run("submit", "--to", "global", "--title", "t", "--body", "b", "--no-notify", "--action", "nuke", "--path", "/x")
     assert r.returncode == 2
 
@@ -155,6 +181,9 @@ def test_submit_with_approval_scope(state_files):
                             scope_actions=["Protected_Write"])
     assert req["scope_paths"] == ["/srv/prod-app/config"]  # normalized + deduped
     assert req["scope_actions"] == ["protected_write"]
+    assert req["kind"] == "approval"
+    # Approval requests DO notify both the target domain channel and ops/deploy log
+    assert [c for c, _ in rec.sent] == [GLOBAL_CH, "logs-ch"]
     card = rec.sent[0][1]
     assert "承認依頼: protected_write" in card and f"!approve {req['id']}" in card and "!deny" in card
     detail = RQ.format_request_detail(RQ.get_request(req["id"]))

@@ -390,6 +390,7 @@ systemctl status devbridge
 ポイント:
 
 - `Environment=PATH=...` に `agy`・`uv`・`claude`・`bg-task`・`ai-worker` の場所を含める（systemd はログインシェルの PATH を引き継がない）
+- `ExecStart` は `.venv/bin/python -m devbridge.bridge serve` を直接起動し、`KillMode=process` を指定してください。これにより `devbridge` の再起動（exit 42 による自動リロード含む）時に、稼働中の `bg-task` ワーカーが cgroup ごと道連れ終了するのを防ぎます
 - `Restart=always` が必須です。devbridge は自分のコードが更新されると **exit 42** で終了し、systemd に再起動してもらいます
 - `NoNewPrivileges=true` はエージェントの `sudo` も封じます。必要な場合のみ外してください
 

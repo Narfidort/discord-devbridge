@@ -27,7 +27,10 @@ Environment=PYTHONUTF8=1
 Environment=PYTHONIOENCODING=utf-8
 # agy, uv, claude, bg-task and your worker command must be on PATH
 Environment=PATH=/home/<user>/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/home/<user>/.local/bin/uv run --no-sync python -m devbridge.bridge serve
+# Run the virtualenv Python directly (not a wrapper) with KillMode=process so
+# devbridge restarts (including exit 42 self-reload) never kill running bg-task workers.
+ExecStart=/opt/discord-devbridge/.venv/bin/python -m devbridge.bridge serve
+KillMode=process
 Restart=always
 RestartSec=3
 # Hardening (adjust to what your agent needs to touch).

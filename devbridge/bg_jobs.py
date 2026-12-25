@@ -706,6 +706,12 @@ def _run_verify(verify_cmd: str | list[str], cwd: str, log_path: Path) -> bool:
 
 
 def _run_worker(job_id: str) -> int:
+    # Detach cleanly from parent HUP so bridge restarts never interrupt workers.
+    if hasattr(signal, "SIGHUP"):
+        try:
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        except OSError:
+            pass
     me, me_start = os.getpid(), proc_start_time(os.getpid())
     with _locked_jobs() as data:
         j = _find(data, job_id)

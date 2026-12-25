@@ -253,7 +253,7 @@ def build_ownership_preamble(room: Room, data: dict[str, Any] | None = None) -> 
     else:
         borrow = (
             "自ドメイン外のパスは `&T`（読み取り専用）。書き込み・`sudo`・`systemctl restart` 等はフックで拒否される。"
-            "他ドメインや共通基盤の変更が必要なら `ops-req submit --to <ドメイン> --title \"<件名>\" --body \"<詳細>\"` で通達し、自分では直さないこと。"
+            "他ドメインや共通基盤の変更・障害報告は `ops-req submit --to <ドメイン> --kind incident|change --code <識別子> --severity low|normal|high --title \"<要点>\" --data '{...}'` で構造化イベントとして記録すること（敬語の依頼文は書かない）。"
         )
     return (
         "[所有権ルール（devbridge borrow-checker）]\n"

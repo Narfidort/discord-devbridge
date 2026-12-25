@@ -1,21 +1,21 @@
-"""`ops-req`: cross-domain change requests ("通達") between Discord channels.
+"""`ops-req`: structured cross-domain events & approval requests between domains.
 
-    ops-req submit --to <domain> --title "<件名>" --body "<詳細>" [--domain-tag <tag>] [--no-notify]
+    ops-req submit --to <domain> --title "<summary>" [--body "<facts>"]
+                   [--kind incident|change|approval|ops] [--code <event_code>]
+                   [--severity low|normal|high|critical] [--data '{"k":"v"}']
+                   [--domain-tag <tag>] [--no-notify]
                    [--path <path> ...] [--action write|protected_write|exec|deploy ...]
     ops-req list [--all] [--to <domain>]
     ops-req show <REQ-ID>
-    ops-req resolve <REQ-ID> --note "<対応結果>" [--no-notify]
-    ops-req reject  <REQ-ID> --note "<理由>"     [--no-notify]
+    ops-req resolve <REQ-ID> --note "<result>" [--no-notify]
+    ops-req reject  <REQ-ID> --note "<reason>" [--no-notify]
 
-A domain that does not own a path must not edit it; it files a request to the owner
-instead. Requests are stored atomically in `.state/requests.json` (REQ-001, ...),
-announced to the owner's representative channel + #logs, and the owner's next agy
-turn gets the pending list injected as lightweight context.
-
-Approval requests: when `--path` / `--action` are given the request carries a
-`scope_paths` / `scope_actions` proposal. The human owner turns it into a
-time-limited ApprovalGrant with `!approve <REQ-ID>` (see `approval.py`), or
-rejects it with `!deny <REQ-ID> <理由>`.
+Requests are stored atomically in `.state/requests.json` (REQ-001, ...).
+Plain AI-to-AI / system events are NEVER posted to human chat channels (`#global`
+etc.); they route only to a dedicated ops/deploy log channel (if configured) and
+are injected compactly into the target domain's next turn.
+Only human approval requests (`--path` / `--action`, requiring `!approve` / `!deny`)
+are announced in the target domain's channel.
 """
 from __future__ import annotations
 
@@ -36,6 +36,8 @@ from .ownership import control_domain, load_ownership, norm_path, representative
 REQUESTS_FILE = Path(os.environ.get("DEVBRIDGE_REQUESTS_FILE") or (STATE_DIR / "requests.json"))
 LAYOUT_FILE = STATE_DIR / "layout.json"
 STATUS_LABEL = {"pending": "未処理", "resolved": "対応済", "rejected": "却下"}
+VALID_KINDS = ("incident", "change", "approval", "ops")
+VALID_SEVERITIES = ("low", "normal", "high", "critical")
 
 Notifier = Callable[[str, str], None]  # (channel_id, text)
 
@@ -69,6 +71,11 @@ def _fmt_ts(ts: float | None) -> str:
 
 def _layout_channel(key: str) -> str | None:
     return ((read_json(LAYOUT_FILE, {}) or {}).get("channels") or {}).get(key)
+
+
+def _ops_log_channel() -> str | None:
+    """Dedicated ops/deploy log channel (never a human chat channel like #global)."""
+    return _layout_channel("ops") or _layout_channel("deploy")
 
 
 def domain_channel(domain: str, own: dict[str, Any] | None = None) -> str | None:
@@ -131,32 +138,55 @@ def _clip(text: str, n: int) -> str:
     return t if len(t) <= n else t[: n - 1] + "…"
 
 
+def _fmt_meta_tag(req: dict[str, Any]) -> str:
+    sev = req.get("severity") or "normal"
+    kind = req.get("kind") or ("approval" if req.get("scope_paths") else "change")
+    code = req.get("code") or ""
+    inner = f"{sev}/{kind}" + (f":{code}" if code else "")
+    return f"[{inner}]"
+
+
+def _fmt_payload(payload: Any, limit: int = 200) -> str:
+    if not payload:
+        return ""
+    try:
+        return _clip(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), limit)
+    except (TypeError, ValueError):
+        return _clip(str(payload), limit)
+
+
 def submission_card(req: dict[str, Any]) -> str:
     src = req.get("from_channel_id")
-    src_s = f"<#{src}>" if src else (req.get("from_channel_name") or "owner-shell")
+    src_dom = req.get("from_domain") or "?"
     tag = f" · `{req['domain_tag']}`" if req.get("domain_tag") else ""
-    scope = ""
+    meta = _fmt_meta_tag(req)
     if req.get("scope_paths"):
+        src_s = f"<#{src}>" if src else (req.get("from_channel_name") or "owner-shell")
         acts = ",".join(req.get("scope_actions") or ["write"])
         paths = " ".join(f"`{p}`" for p in (req.get("scope_paths") or [])[:3])
-        scope = (f"承認依頼: {acts} → {paths}\n"
-                 f"-# 承認 `!approve {req['id']}` · 却下 `!deny {req['id']} <理由>`\n")
+        body_part = f"{_clip(req.get('body') or '', 220)}\n" if req.get("body") else ""
+        return (
+            f"**承認依頼 {req['id']}** `{src_dom}` → `{req['to']}`{tag}\n"
+            f"**{_clip(req['title'], 60)}**\n"
+            f"{body_part}"
+            f"承認依頼: {acts} → {paths}\n"
+            f"-# 承認 `!approve {req['id']}` · 却下 `!deny {req['id']} <理由>` · from {src_s}"
+        )
+    detail_parts = [p for p in (_clip(req.get("body") or "", 200), _fmt_payload(req.get("payload"), 180)) if p]
+    detail = ("\n" + " | ".join(detail_parts)) if detail_parts else ""
     return (
-        f"**通達 {req['id']}** → `{req['to']}`{tag}\n"
-        f"**{_clip(req['title'], 60)}**\n"
-        f"{_clip(req.get('body') or '', 280)}\n"
-        f"{scope}"
-        f"-# from {src_s}（`{req.get('from_domain') or '?'}`）· 対応: `ops-req resolve {req['id']} --note \"...\"`"
+        f"`{req['id']}` {meta} `{src_dom}` → `{req['to']}`{tag}\n"
+        f"{_clip(req['title'], 80)}{detail}"
     )
 
 
 def closing_card(req: dict[str, Any]) -> str:
-    head = "対応完了" if req["status"] == "resolved" else "却下"
-    by = req.get("closed_by_channel_name") or req.get("closed_by_domain") or "owner"
+    by = req.get("closed_by_domain") or req.get("closed_by_channel_name") or "owner"
+    note = _clip(req.get("note") or "", 260)
     return (
-        f"**{req['id']} {head}** — {_clip(req['title'], 50)}\n"
-        f"{_clip(req.get('note') or '', 300)}\n"
-        f"-# by {by}（`{req['to']}`）"
+        f"`{req['id']}` [{req['status']}] — {_clip(req['title'], 60)}\n"
+        f"{note}\n"
+        f"-# by `{by}` → `{req['to']}`"
     )
 
 
@@ -178,9 +208,13 @@ def _origin_from_env() -> dict[str, str]:
 def submit_request(
     to: str,
     title: str,
-    body: str,
+    body: str = "",
     *,
     domain_tag: str = "",
+    kind: str = "",
+    code: str = "",
+    severity: str = "normal",
+    payload: dict[str, Any] | None = None,
     origin: dict[str, str] | None = None,
     notifier: Notifier | None = None,
     path: Path | None = None,
@@ -205,14 +239,25 @@ def submit_request(
         bad = [a for a in sa if a not in VALID_ACTIONS]
         if bad:
             raise ValueError(f"unknown action(s): {', '.join(bad)} (valid: {', '.join(VALID_ACTIONS)})")
+    eff_kind = str(kind or "").strip().lower() or ("approval" if sp else "change")
+    if eff_kind not in VALID_KINDS:
+        raise ValueError(f"unknown kind `{eff_kind}` (valid: {', '.join(VALID_KINDS)})")
+    eff_sev = str(severity or "normal").strip().lower()
+    if eff_sev not in VALID_SEVERITIES:
+        raise ValueError(f"unknown severity `{eff_sev}` (valid: {', '.join(VALID_SEVERITIES)})")
+    eff_code = str(code or "").strip()[:64]
+    if payload is not None and not isinstance(payload, dict):
+        raise ValueError("payload must be a JSON object")
     now = time.time() if now is None else now
     with _locked(path) as data:
         data["seq"] = int(data["seq"]) + 1
-        req = {
+        req: dict[str, Any] = {
             "id": f"REQ-{data['seq']:03d}",
             "to": to,
+            "kind": eff_kind,
+            "severity": eff_sev,
             "title": title.strip()[:200],
-            "body": body.strip()[:4000],
+            "body": str(body or "").strip()[:4000],
             "domain_tag": domain_tag.strip(),
             "status": "pending",
             "from_channel_id": origin.get("channel_id", ""),
@@ -222,12 +267,19 @@ def submit_request(
             "updated_at": now,
             "note": "",
         }
+        if eff_code:
+            req["code"] = eff_code
+        if payload:
+            req["payload"] = payload
         if sp:
             req["scope_paths"] = list(dict.fromkeys(sp))
             req["scope_actions"] = list(dict.fromkeys(sa or ["write"]))
         data["requests"].append(req)
     _audit("submit", req, "pending")
-    _broadcast([domain_channel(to, own), _layout_channel("deploy")], submission_card(req), notifier)
+    # Route: only human-approval requests notify a chat channel; plain AI/system
+    # events go strictly to the dedicated ops/deploy log channel (if any).
+    targets = [domain_channel(to, own), _ops_log_channel()] if sp else [_ops_log_channel()]
+    _broadcast(targets, submission_card(req), notifier)
     return req
 
 
@@ -269,7 +321,8 @@ def close_request(
                 hit[k] = v
         req = dict(hit)
     _audit(status, req, status, note)
-    _broadcast([req.get("from_channel_id"), _layout_channel("deploy")], closing_card(req), notifier)
+    targets = [req.get("from_channel_id"), _ops_log_channel()] if req.get("scope_paths") else [_ops_log_channel()]
+    _broadcast(targets, closing_card(req), notifier)
     return req
 
 
@@ -297,7 +350,7 @@ def get_request(req_id: str, *, path: Path | None = None) -> dict[str, Any] | No
 # ------------------------------------------------------------------ formatting
 
 def format_pending_for_prompt(domain: str | None, *, path: Path | None = None, limit: int = 5) -> str:
-    """Lightweight context injected at the start of the owning domain's next agy turn."""
+    """Lightweight structured context injected at the start of the owning domain's next agy turn."""
     if not domain:
         return ""
     pending = list_requests(to=domain, path=path)
@@ -305,13 +358,18 @@ def format_pending_for_prompt(domain: str | None, *, path: Path | None = None, l
         return ""
     lines = [f"[ops-req: ドメイン `{domain}` 宛の未処理通達 {len(pending)} 件]"]
     for r in pending[:limit]:
-        src = r.get("from_channel_name") or r.get("from_domain") or "?"
-        lines.append(f"- {r['id']} 「{_clip(r['title'], 60)}」 from {src}: {_clip(r.get('body') or '', 160)}")
+        src = r.get("from_domain") or r.get("from_channel_name") or "?"
+        meta = _fmt_meta_tag(r)
+        extra = " | ".join(
+            p for p in (_clip(r.get("body") or "", 120), _fmt_payload(r.get("payload"), 120)) if p
+        )
+        suffix = f": {extra}" if extra else ""
+        lines.append(f"- {r['id']} {meta} {src}->{r['to']} 「{_clip(r['title'], 60)}」{suffix}")
     if len(pending) > limit:
         lines.append(f"- …ほか {len(pending) - limit} 件（`ops-req list --to {domain}`）")
     lines.append(
-        "オーナーの指示と関係がある/すぐ済むものは対応し `ops-req resolve <ID> --note \"...\"`、"
-        "対応しないものは `ops-req reject <ID> --note \"理由\"`。無関係なら今回は触れなくてよい。"
+        "対応時は `ops-req resolve <ID> --note \"...\"`、対象外は `ops-req reject <ID> --note \"...\"`。"
+        "無関係なら触れなくてよい。"
     )
     return "\n".join(lines)
 
@@ -337,11 +395,17 @@ def format_requests_summary(*, include_closed: bool = False, limit: int = 8, pat
 def format_request_detail(r: dict[str, Any]) -> str:
     lines = [
         f"**{r['id']}** [{STATUS_LABEL.get(r.get('status', ''), r.get('status'))}] → `{r['to']}`"
+        + f" · {_fmt_meta_tag(r)}"
         + (f" · `{r['domain_tag']}`" if r.get("domain_tag") else ""),
         f"**{r['title']}**",
-        r.get("body") or "",
-        f"-# from {r.get('from_channel_name') or '?'}（`{r.get('from_domain') or '?'}`）· {_fmt_ts(r.get('created_at'))}",
     ]
+    if r.get("body"):
+        lines.append(r["body"])
+    if r.get("payload"):
+        lines.append(f"payload: `{_fmt_payload(r['payload'], 400)}`")
+    lines.append(
+        f"-# from {r.get('from_channel_name') or '?'}（`{r.get('from_domain') or '?'}`）· {_fmt_ts(r.get('created_at'))}"
+    )
     if r.get("scope_paths"):
         lines.append(f"承認スコープ: {','.join(r.get('scope_actions') or ['write'])}")
         lines.extend(f"- `{p}`" for p in r["scope_paths"][:5])
@@ -360,7 +424,11 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("submit")
     s.add_argument("--to", required=True, help="target domain (see `!owner` / ownership.json)")
     s.add_argument("--title", required=True)
-    s.add_argument("--body", required=True)
+    s.add_argument("--body", default="", help="terse factual details (optional when --code/--data is set)")
+    s.add_argument("--kind", default="", help=f"event kind: {' / '.join(VALID_KINDS)}")
+    s.add_argument("--code", default="", help="machine-readable event/error code (e.g. bg_cgroup_kill)")
+    s.add_argument("--severity", default="normal", help=f"severity: {' / '.join(VALID_SEVERITIES)}")
+    s.add_argument("--data", default="", help="JSON object payload (e.g. '{\"rc\":42}')")
     s.add_argument("--domain-tag", default="")
     s.add_argument("--no-notify", action="store_true")
     s.add_argument("--path", action="append", default=None, help="approval scope path (repeatable)")
@@ -379,10 +447,25 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if args.cmd == "submit":
+        payload_obj: dict[str, Any] | None = None
+        if args.data:
+            try:
+                parsed = json.loads(args.data)
+            except json.JSONDecodeError as exc:
+                print(f"ERROR: invalid --data JSON: {exc}", file=sys.stderr)
+                return 2
+            if not isinstance(parsed, dict):
+                print("ERROR: --data must be a JSON object", file=sys.stderr)
+                return 2
+            payload_obj = parsed
         notifier = None if args.no_notify else discord_notifier()
         try:
-            req = submit_request(args.to, args.title, args.body, domain_tag=args.domain_tag, notifier=notifier,
-                                 scope_paths=args.path, scope_actions=args.action)
+            req = submit_request(
+                args.to, args.title, args.body,
+                domain_tag=args.domain_tag, kind=args.kind, code=args.code,
+                severity=args.severity, payload=payload_obj,
+                notifier=notifier, scope_paths=args.path, scope_actions=args.action,
+            )
         except ValueError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2

@@ -27,9 +27,9 @@
 ## 2. 所有権モデル（`ownership.json`）
 - 自分のチャンネル（ドメイン）が書き込めるのは `ownership.json` の `owned_paths` 配下だけです。
   他ドメインの所有物や `owner_only.protected_paths` への書き込みは `agy_hook.py` がハードに拒否します。
-- 所有外のパスを変更する必要があるときは、直接編集を試みず通達してください:
+- 所有外のパスを変更する必要があるときや共通基盤の異常を検知したときは、直接編集を試みず構造化イベントとして起票してください（人間向けの敬語依頼文は書かず、コード・事実・JSON ペイロードのみ簡潔に渡す）:
   ```
-  ops-req submit --to <所有ドメイン> --title "<件名>" --body "<詳細>" [--path <path> --action write|protected_write|exec|deploy]
+  ops-req submit --to <所有ドメイン> --kind incident|change --code <event_code> --severity normal|high --title "<要点>" --data '{"key":"val"}' [--path <path> --action write|protected_write|exec|deploy]
   ```
 - 同じリソースへの同時編集を避けたいときは `ops-lock acquire <path> --reason "<理由>"` で排他ロックを取る
   （既定 TTL 900 秒。使い終わったら `ops-lock release <lock-id>`）。
