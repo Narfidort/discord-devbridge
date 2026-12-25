@@ -162,6 +162,7 @@ def test_room_env_includes_parent_and_domain(own_file, harness):
 class FakeDiscord:
     def __init__(self):
         self.sent: list[tuple[str, str]] = []
+        self.edited: list[tuple[str, str, str]] = []
         self.created: list[dict] = []
         self.channels: list[dict] = []
         self.inbox: dict[str, list[dict]] = {}
@@ -177,6 +178,7 @@ class FakeDiscord:
         return [{"id": str(self._n)}]
 
     def edit_message(self, cid, mid, body):
+        self.edited.append((cid, mid, body))
         return {"id": mid}
 
     def delete_message(self, cid, mid):
@@ -380,3 +382,33 @@ def test_status_preview_cli_runs_offline(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     assert "Board 1: SYSTEM STATUS" in r.stdout and "Board 2: AI QUOTA & LINEAR PACE" in r.stdout
     assert "limit 1950" in r.stdout and "NG" not in r.stdout
+
+
+def test_reload_message_is_edited_to_reloaded_after_restart(bridge, monkeypatch):
+    # Auto-reload announcement records message id in state and edits it on next startup.
+    bridge._announce_reload(GLOBAL_CH)
+    assert bridge.discord.sent[-1] == (GLOBAL_CH, "-# Reloading devbridge...")
+    pending = bridge.load_state()["pending_reloads"]
+    assert len(pending) == 1
+    mid = pending[0]["message_id"]
+
+    # Manual !restart also records its notice and avoids duplicating once restart_requested is set.
+    monkeypatch.setattr(BR, "_verify_devbridge_syntax", lambda: None)
+    room = Room(cid=PROJ_B_CH, name="#main", is_thread=False)
+    out = bridge._handle_builtin(room, "!restart", owner_msg("!restart"))
+    assert out == ""
+    assert bridge.restart_requested.is_set()
+    assert bridge.discord.sent[-1] == (PROJ_B_CH, "-# Restarting devbridge...")
+    # Second !restart while already scheduled does not post another message.
+    before_count = len(bridge.discord.sent)
+    assert bridge._handle_builtin(room, "!restart", owner_msg("!restart")) == ""
+    assert len(bridge.discord.sent) == before_count
+
+    # On new process boot, all pending reload notices are edited to Reloaded and cleared.
+    edited = bridge._complete_pending_reloads()
+    assert edited == 2
+    assert bridge.discord.edited[0] == (GLOBAL_CH, mid, "-# Reloaded devbridge.")
+    assert bridge.discord.edited[1][0] == PROJ_B_CH
+    assert bridge.discord.edited[1][2] == "-# Reloaded devbridge."
+    assert bridge.load_state()["pending_reloads"] == []
+    assert bridge._complete_pending_reloads() == 0

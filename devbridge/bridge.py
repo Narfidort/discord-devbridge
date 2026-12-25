@@ -546,6 +546,7 @@ class DevBridge:
             st.setdefault("claude_cooldowns", {})
             st.setdefault("quota_block", {})
             st.setdefault("pending_delivery", {})
+            st.setdefault("pending_reloads", [])
             return st
 
     def update_state(self, fn) -> dict[str, Any]:
@@ -1294,9 +1295,18 @@ class DevBridge:
             err = _verify_devbridge_syntax()
             if err:
                 return f"❌ `devbridge/` に構文エラーがあるため再起動を中止しました:\n```\n{err[:1000]}\n```"
-            self.restart_requested.set()
-            post_deploy_log(self.discord, self.layout, "Manual restart requested for `devbridge`.")
-            return "-# Restarting devbridge..."
+            with self.active_lock:
+                already = self.restart_requested.is_set()
+                if not already:
+                    self.restart_requested.set()
+            if not already:
+                self._announce_reload(
+                    room.cid,
+                    text="-# Restarting devbridge...",
+                    done_text="-# Reloaded devbridge.",
+                )
+                post_deploy_log(self.discord, self.layout, "Manual restart requested for `devbridge`.")
+            return ""
 
         if cmd == "!stop":
             ensure_state_dir()
@@ -1746,10 +1756,14 @@ class DevBridge:
                         f"⚠ `devbridge/` が更新されましたが構文エラーがあるため自動再起動を保留しました:\n```\n{syntax_err[:1000]}\n```",
                     )
                 else:
-                    log("devbridge/ changed and syntax verified -> scheduling clean restart")
-                    self.discord.send_message(cid, "-# Reloading devbridge...")
-                    post_deploy_log(self.discord, self.layout, "devbridge reloaded after code change.")
-                    self.restart_requested.set()
+                    with self.active_lock:
+                        already = self.restart_requested.is_set()
+                        if not already:
+                            self.restart_requested.set()
+                    if not already:
+                        log("devbridge/ changed and syntax verified -> scheduling clean restart")
+                        self._announce_reload(cid)
+                        post_deploy_log(self.discord, self.layout, "devbridge reloaded after code change.")
         except Exception as exc:
             log(f"Error processing {room.name}: {exc!r}")
             try:
@@ -2010,6 +2024,45 @@ class DevBridge:
                 dispatched += 1
         return dispatched
 
+    def _announce_reload(
+        self,
+        cid: str,
+        text: str = "-# Reloading devbridge...",
+        done_text: str = "-# Reloaded devbridge.",
+    ) -> None:
+        sent = self.discord.send_message(cid, text)
+        mid = str((sent[0] or {}).get("id") or "") if sent else ""
+        if mid:
+            def _rec(s, _cid=cid, _mid=mid, _done=done_text):
+                items = list(s.get("pending_reloads") or [])
+                items.append({"channel_id": _cid, "message_id": _mid, "done_text": _done})
+                s["pending_reloads"] = items[-10:]
+
+            self.update_state(_rec)
+
+    def _complete_pending_reloads(self) -> int:
+        pending: list[dict[str, Any]] = []
+
+        def _take(s):
+            nonlocal pending
+            pending = list(s.get("pending_reloads") or [])
+            s["pending_reloads"] = []
+
+        self.update_state(_take)
+        edited = 0
+        for item in pending:
+            cid = str(item.get("channel_id") or "")
+            mid = str(item.get("message_id") or "")
+            done_text = str(item.get("done_text") or "-# Reloaded devbridge.")
+            if not cid or not mid:
+                continue
+            try:
+                self.discord.edit_message(cid, mid, done_text)
+                edited += 1
+            except Exception as exc:
+                log(f"Reload message update failed ({cid}/{mid}): {exc}")
+        return edited
+
     def ensure_layout(self) -> dict[str, Any]:
         self.layout = setup_guild_layout(self.discord, self.guild_id, self.dev_channel_id, cfg=self.cfg)
         self.refresh_dashboard(force=True)
@@ -2038,6 +2091,7 @@ class DevBridge:
         )
         gw = GatewayWatcher(self.token, self.current_status, self.wake_event)
         gw.start()
+        self._complete_pending_reloads()
 
         try:
             while not self.stop_requested.is_set():
