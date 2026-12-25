@@ -1,12 +1,11 @@
-"""Quota guard for the main agy agent: usage modes, conversation rotation, Claude CLI fallback.
+"""Neon quota guard: usage modes, conversation rotation, and Claude CLI fallback.
 
 Modes (decided per agy quota group, from cached `agy /usage`):
   normal    : remaining above thresholds -> full agent work allowed
-  eco       : 5h < DEVBRIDGE_ECO_5H_PCT or 1w < DEVBRIDGE_ECO_1W_PCT -> reply-only
-              (agy hook blocks tools except reading + delegation to bg workers)
-  exhausted : remaining <= DEVBRIDGE_EXHAUSTED_PCT, or agy returned RESOURCE_EXHAUSTED
-              -> agy is not called; owner replies go to Claude Code CLI backends
-                 (DEVBRIDGE_CLAUDE_BACKENDS, tried in order)
+  eco       : 5h < NEON_ECO_5H_PCT or 1w < NEON_ECO_1W_PCT -> reply-only
+              (agy hook blocks tools except reading + delegation to ai-worker)
+  exhausted : remaining <= NEON_EXHAUSTED_PCT, or agy returned RESOURCE_EXHAUSTED
+              -> agy is not called; owner replies go to Claude CLI (Max -> Pro)
 """
 from __future__ import annotations
 
@@ -21,8 +20,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .common import STATE_DIR, atomic_json, ensure_state_dir, log, read_json
+from .config import get_config
 
-MODE_FILE = STATE_DIR / "agy-mode.json"
+MODE_FILE = STATE_DIR / "neon-mode.json"
 
 GEMINI_GROUP = "Gemini Models"
 THIRD_PARTY_GROUP = "Claude and GPT models"
@@ -44,20 +44,25 @@ class Thresholds:
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "Thresholds":
+        """Defaults come from `harness.toml` [runtime] (or its `.env` fallback,
+        see `devbridge/config.py`); an explicit `env` dict or legacy env vars
+        still override, for backward compatibility with older deployments."""
         e = env or {}
+        rc = get_config().runtime
 
-        def g(k: str, d: float) -> float:
+        def g(key: str, legacy_key: str, default: float) -> float:
+            raw = e.get(key) or os.environ.get(key) or e.get(legacy_key) or os.environ.get(legacy_key)
             try:
-                return float(e.get(k) or os.environ.get(k) or d)
+                return float(raw) if raw is not None else default
             except ValueError:
-                return d
+                return default
 
         return cls(
-            eco_5h=g("DEVBRIDGE_ECO_5H_PCT", 10.0),
-            eco_1w=g("DEVBRIDGE_ECO_1W_PCT", 3.0),
-            exhausted=g("DEVBRIDGE_EXHAUSTED_PCT", 1.0),
-            rotate_tokens=int(g("DEVBRIDGE_ROTATE_TOKENS", 400_000)),
-            rotate_turns=int(g("DEVBRIDGE_ROTATE_TURNS", 20)),
+            eco_5h=g("DEVBRIDGE_ECO_5H_PCT", "NEON_ECO_5H_PCT", rc.eco_5h_pct),
+            eco_1w=g("DEVBRIDGE_ECO_1W_PCT", "NEON_ECO_1W_PCT", rc.eco_1w_pct),
+            exhausted=g("DEVBRIDGE_EXHAUSTED_PCT", "NEON_EXHAUSTED_PCT", rc.exhausted_pct),
+            rotate_tokens=int(g("DEVBRIDGE_ROTATE_TOKENS", "NEON_ROTATE_TOKENS", 400_000)),
+            rotate_turns=int(g("DEVBRIDGE_ROTATE_TURNS", "NEON_ROTATE_TURNS", 20)),
         )
 
 
@@ -181,34 +186,22 @@ def rotation_reason(meta: dict[str, Any] | None, model: str, th: Thresholds) -> 
 
 # ---------------------------------------------------------------- Claude CLI fallback
 
-def parse_claude_backends(spec: str | None) -> list[tuple[str, str, Path, str]]:
-    """Parse DEVBRIDGE_CLAUDE_BACKENDS.
-
-    Format: comma-separated `name=CLAUDE_CONFIG_DIR[:Label]`, tried in order, e.g.
-      `primary=~/.claude-primary:Claude Primary,secondary=~/.claude-secondary`
-    Empty -> a single backend using the default Claude Code config dir (~/.claude).
-    Returns [(name, label, config_dir, usage_cache_filename), ...].
-    """
-    out: list[tuple[str, str, Path, str]] = []
-    for item in (spec or "").split(","):
-        item = item.strip()
-        if not item or "=" not in item:
-            continue
-        name, rest = item.split("=", 1)
-        name = re.sub(r"[^A-Za-z0-9_-]+", "-", name.strip()) or "claude"
-        path_str, _, label = rest.partition(":")
-        # Allow Windows drive letters such as C:/... (single letter before ':')
-        if len(path_str) == 1 and label:
-            path_part, _, label = label.partition(":")
-            path_str = f"{path_str}:{path_part}"
-        out.append((name, label.strip() or name, Path(path_str.strip()).expanduser(), f"usage-{name}.json"))
-    if not out:
-        out.append(("claude", "Claude", Path.home() / ".claude", "usage-claude.json"))
-    return out
-
-
-CLAUDE_BACKENDS = parse_claude_backends(os.environ.get("DEVBRIDGE_CLAUDE_BACKENDS"))
 CLAUDE_RATE_PATTERNS = ("rate limit", "rate_limit", "usage limit", "hit your limit", "429", "overloaded", "quota")
+
+
+def claude_fallback_backends() -> list[tuple[str, str, Path, str]]:
+    """Claude CLI fallback backends (`[[providers]]` with kind=claude_oauth,
+    fallback_capable=true), in `runtime.fallback_order` / priority order."""
+    from .providers import fallback_providers
+
+    out: list[tuple[str, str, Path, str]] = []
+    for p in fallback_providers():
+        if p.kind != "claude_oauth":
+            continue
+        cfg_dir = p.config_dir or (Path.home() / f".{p.id}")
+        cache = p.usage_file or f"usage-{p.id}.json"
+        out.append((p.id, p.label or p.id, cfg_dir, cache))
+    return out
 
 
 @dataclass
@@ -262,7 +255,7 @@ def run_claude_fallback(
     proc_holder: dict[str, Any] | None = None,
     build_fresh_prompt: Callable[[], str] | None = None,
 ) -> tuple[FallbackResult, dict[str, Any]]:
-    """Run the owner's message on Claude Code CLI (CLAUDE_BACKENDS, in order).
+    """Run the owner's message on Claude Code CLI (Max, then Pro).
 
     Returns (result, updated cooldowns). `session` = {"backend", "session_id"} for --resume.
     `build_fresh_prompt` is used when a new session has to be started (adds handoff context).
@@ -270,8 +263,8 @@ def run_claude_fallback(
     now = time.time()
     cooldowns = dict(cooldowns or {})
     last_err = "利用可能な Claude CLI がありません"
-    for name, label, cfg_dir, cache in CLAUDE_BACKENDS:
-        if not cfg_dir.exists():
+    for name, label, cfg_dir, cache in claude_fallback_backends():
+        if not (cfg_dir / ".credentials.json").exists():
             continue
         if _claude_backend_cooling(name, cooldowns, now) or _claude_usage_full(STATE_DIR / cache, now):
             last_err = f"{label} は上限に達しています"
@@ -307,8 +300,7 @@ def _run_claude_once(
     proc_holder: dict[str, Any] | None,
 ) -> FallbackResult:
     env = dict(os.environ)
-    if cfg_dir != Path.home() / ".claude":
-        env["CLAUDE_CONFIG_DIR"] = str(cfg_dir)
+    env["CLAUDE_CONFIG_DIR"] = str(cfg_dir)
     env.pop("ANTHROPIC_API_KEY", None)
     env.pop("ANTHROPIC_BASE_URL", None)
     cmd = [

@@ -1,0 +1,138 @@
+# =====================================================================
+# devbridge harness configuration
+#
+# Copy to `harness.toml` (same directory as this file, or point
+# DEVBRIDGE_CONFIG_PATH at it) and edit to match YOUR setup: which AI
+# plan(s) you actually pay for, which services you want monitored, and
+# which project(s) devbridge should drive. Nothing in this file is
+# required — devbridge works fine with none of it, falling back to
+# `.env` (see `.env.example`) and safe generic defaults.
+#
+# Three worked examples are included below as comments:
+#   1. Antigravity (`agy`) only — the simplest single-plan setup.
+#   2. Claude only (Max or Pro, no Antigravity) — primary adapter = claude.
+#   3. Several plans combined, with Claude CLI fallback — what's active below.
+# Delete whichever providers you don't use; unconfigured ones are
+# skipped automatically (no credentials / env var -> never called).
+# =====================================================================
+
+[instance]
+name = "devbridge"
+# Project this instance mainly drives (main channel / #sandbox).
+default_project = "my-app"
+# Working directory for that project.
+default_workspace = "~/projects/my-app"
+# Working directory for the #global / ops channel.
+global_workspace = "~"
+# One-line safety rule injected into every system prompt.
+safety_rules = "オーナーの明示指示なく既存サービスの停止・再起動・ポート変更、.env や認証情報・顧客データの公開を行わないこと。"
+# Or load a longer policy from a file instead (takes priority when set):
+# safety_rules_file = "~/AGENTS.md"
+# systemd unit / scheduled task shown by `!status` when no service is specified.
+default_service = ""
+
+# ---------------------------------------------------------------------
+# Services monitored on the dashboard (systemd units / Windows scheduled
+# tasks). Add one [services.<key>] block per service; the key is just a
+# short name used in commands like `!status <key>`.
+# ---------------------------------------------------------------------
+# [services.my-app]
+# unit = "my-app.service"
+# label = "My App"
+
+# ---------------------------------------------------------------------
+# Providers: each is one AI plan / backend devbridge can call.
+#   kind = "agy"          -> Antigravity CLI (local login, no config_dir)
+#   kind = "claude_oauth" -> Claude Code CLI signed in via CLAUDE_CONFIG_DIR
+#   kind = "api_key"      -> any backend gated by a single env var
+#   kind = "command"      -> arbitrary CLI command
+# `quota_capable` providers show up on the quota dashboard.
+# `fallback_capable` providers are tried (in `runtime.fallback_order`,
+# else by ascending `priority`) when the primary adapter is exhausted.
+# ---------------------------------------------------------------------
+
+# --- Example 1: Antigravity only -------------------------------------
+# [[providers]]
+# id = "agy"
+# label = "Antigravity"
+# kind = "agy"
+# priority = 10
+# model = "gemini-4-neon-high"
+# quota_capable = true
+
+# --- Example 2: Claude only (Max, no Antigravity) ---------------------
+# [[providers]]
+# id = "claude-max"
+# label = "Claude Max"
+# kind = "claude_oauth"
+# priority = 10
+# config_dir = "~/.claude-max"
+# usage_file = "usage-claude-max.json"
+# fallback_capable = true
+# [runtime]
+# primary_adapter = "claude"
+
+# --- Example 3 (active below): Antigravity primary + two Claude plans
+#     + one API-key backend for ad-hoc delegation --------------------
+[[providers]]
+id = "agy"
+label = "Antigravity"
+kind = "agy"
+priority = 10
+model = "gemini-4-neon-high"
+quota_capable = true
+
+[[providers]]
+id = "claude-max"
+label = "Claude Max"
+kind = "claude_oauth"
+priority = 20
+config_dir = "~/.claude-max"
+usage_file = "usage-claude-max.json"
+fallback_capable = true
+
+[[providers]]
+id = "claude-pro"
+label = "Claude Pro"
+kind = "claude_oauth"
+priority = 30
+config_dir = "~/.claude-pro"
+usage_file = "usage-claude-pro.json"
+fallback_capable = true
+
+[[providers]]
+id = "backend-api"
+label = "Backend API"
+kind = "api_key"
+priority = 40
+env_key = "BACKEND_API_KEY"
+enabled = false  # flip to true once BACKEND_API_KEY is set
+
+[runtime]
+# "agy" | "claude" | "command"
+primary_adapter = "agy"
+# Order to try fallback_capable providers in; empty = priority order.
+fallback_order = ["claude-max", "claude-pro"]
+# Eco (reply-only) mode when 5h / weekly remaining % drops below these.
+eco_5h_pct = 10.0
+eco_1w_pct = 3.0
+# Primary-adapter fallback kicks in at or below this remaining %.
+exhausted_pct = 1.0
+
+[loop]
+default_concurrency = 1
+max_concurrency = 4
+reconcile_interval_sec = 60
+stall_timeout_sec = 1800
+max_retries = 3
+circuit_breaker_failures = 5
+auto_worktree = false
+
+[verification]
+default_timeout_sec = 600
+
+# One command list per project/domain; `verification.commands.<key>`
+# is run to sanity-check that project's changes.
+[verification.commands]
+my-app = ["pytest", "-q"]
+# docs = ["mkdocs", "build"]

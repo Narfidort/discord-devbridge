@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# ops-req: cross-domain change requests (submit / list / show / resolve / reject).
+#
+# Symlink onto PATH if you like, e.g.: sudo ln -s "$(pwd)/bin/ops-req" /usr/local/bin/ops-req
+set -euo pipefail
+src="${BASH_SOURCE[0]}"
+while [ -L "$src" ]; do
+  dir="$(cd -P "$(dirname "$src")" && pwd)"
+  src="$(readlink "$src")"
+  [[ "$src" != /* ]] && src="$dir/$src"
+done
+# shellcheck source=_devbridge-exec.sh
+. "$(cd -P "$(dirname "$src")" && pwd)/_devbridge-exec.sh"
+devbridge_exec devbridge.requests_queue "$@"

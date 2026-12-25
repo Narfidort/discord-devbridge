@@ -261,7 +261,31 @@ stateDiagram-v2
 
 ---
 
-## 10. まとめ
+## 10. 作業ループエンジン（止まらない・並列を維持する）
+
+`bg-task` だけでは「投げて完了通知したら終わり」なので、並列タスクが全部終わると次の一手を誰も要求せず、
+ループが無言で止まります。`devbridge/loop_engine.py` は「目標達成まで N 並列を維持する」を明示的な制御ループにします。
+
+```text
+reconcile():
+ (a) 生存/stall 確認   bg_jobs が /proc で PID 指紋・ゾンビ・無出力を検知
+ (b) 回収+検証         done / 検証NG→自動再修正 / 失敗→別バックエンドで再試行
+ (c) 空きスロット      available = effective_concurrency - active
+                       normal=目標, eco=半分, exhausted=0（回復で自動再開）
+ (d) 補充              backlog から依存順に投入 / 空なら司令塔へ補充要求
+                       連続失敗・反復上限・補充空振り上限で tripped→エスカレーション
+```
+
+- 状態は `.state/loops.json`（flock 保護）。デーモン再起動後も実行中ジョブを再追跡し、重複起動しない
+- 操作: `!loop new <並列数> <目標>` / `!loop add <id> <指示>`（`after:<tid>` で依存）/ `!loop status`
+- 定期実行: `python -m devbridge.loop_engine tick`（デーモンの poll から呼ぶか、タイマーで実行）
+- 司令塔への通知: `LoopEngine.claim_outbox(channel)` → `format_outbox_prompt()` を内部プロンプトとして渡す
+- 完了通知は `bg_jobs.claim_unnotified_batch()` で近接完了をまとめ、配信後に `ack_notified()`（未 ack はリース切れで再配信）
+- 並列タスクの隔離が必要なら `isolate_worktree=True`（`devbridge/worktree.py` がタスク毎に git worktree を作成）
+
+---
+
+## 11. まとめ
 
 - 人間は **方向づけと判断** に集中し、手を動かすのはエージェントと裏ワーカー
 - チャンネル / スレッドで **並列のブランチ** を作り、`!merge` で司令塔に集約

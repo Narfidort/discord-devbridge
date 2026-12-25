@@ -20,6 +20,9 @@ Type=simple
 User=<user>
 Group=<group>
 WorkingDirectory=/opt/discord-devbridge
+# harness.toml / ownership.json / .env are read relative to WorkingDirectory by
+# default; set DEVBRIDGE_CONFIG_PATH / DEVBRIDGE_OWNERSHIP_FILE here only if you
+# keep them elsewhere.
 Environment=PYTHONUTF8=1
 Environment=PYTHONIOENCODING=utf-8
 # agy, uv, claude, bg-task and your worker command must be on PATH

@@ -11,7 +11,10 @@ dist/
 .env
 .env.*
 !.env.example
+harness.toml
+ownership.json
 .state/
+.worktrees/
 logs/
 *.log
 *.pid

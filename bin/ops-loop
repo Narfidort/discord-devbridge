@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# ops-loop: persistent work loops (same syntax as Discord `!loop`, e.g. `ops-loop add <id> <prompt>`).
+#
+# Symlink onto PATH if you like, e.g.: sudo ln -s "$(pwd)/bin/ops-loop" /usr/local/bin/ops-loop
+set -euo pipefail
+src="${BASH_SOURCE[0]}"
+while [ -L "$src" ]; do
+  dir="$(cd -P "$(dirname "$src")" && pwd)"
+  src="$(readlink "$src")"
+  [[ "$src" != /* ]] && src="$dir/$src"
+done
+# shellcheck source=_devbridge-exec.sh
+. "$(cd -P "$(dirname "$src")" && pwd)/_devbridge-exec.sh"
+channel="${DEVBRIDGE_CHANNEL_ID:-}"
+if [ "${1:-}" = "--channel" ]; then
+  channel="${2:-}"
+  shift 2 || true
+fi
+case "${1:-}" in
+  tick|outbox)
+    sub="$1"; shift
+    if [ -n "$channel" ]; then set -- --channel "$channel" "$@"; fi
+    devbridge_exec devbridge.loop_engine "$sub" "$@" ;;
+esac
+if [ -z "$channel" ]; then
+  echo "ops-loop: DEVBRIDGE_CHANNEL_ID is not set (run inside a devbridge agent, or pass --channel <id>)" >&2
+  exit 2
+fi
+devbridge_exec devbridge.loop_engine cmd --channel "$channel" --cwd "$PWD" loop "$@"

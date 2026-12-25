@@ -1,7 +1,7 @@
 [project]
 name = "discord-devbridge"
-version = "0.1.0"
-description = "Smartphone-driven Discord control plane for an always-on AI coding agent (Antigravity CLI / agy)"
+version = "0.2.0"
+description = "Multi-project AI agent harness with a Discord control plane: Rust-style ownership model, persistent work loop, human approval & post-run verification gates, and pluggable AI providers (harness.toml)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.12"

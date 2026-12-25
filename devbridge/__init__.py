@@ -1,1 +1,1 @@
-"""Discord <-> Antigravity CLI (agy) smartphone development control plane."""
+"""nv Discord control plane (devbridge): agy bridge + ownership borrow checker + ops-lock / ops-req."""

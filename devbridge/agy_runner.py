@@ -7,33 +7,29 @@ import shutil
 import subprocess
 import threading
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
 from .common import NO_WINDOW, ROOT, STATE_DIR, atomic_json, ensure_state_dir, log, read_json
-from .quota_guard import CLAUDE_BACKENDS, is_quota_error, parse_resets_in
+from .providers import enabled_providers, worker_state_dir
+from .quota_board import fetch_claude_usage, parse_iso_epoch
+from .quota_guard import is_quota_error, parse_resets_in
 
-DEFAULT_MODEL = "gemini-4-neon-high"
-USAGE_CACHE_FILE = STATE_DIR / "usage-agy.json"
-USAGE_LABEL = os.environ.get("DEVBRIDGE_AGENT_SHORT") or "agy"
-AI_WORKER_CONFIG_DIR = Path(
-    os.environ.get("DEVBRIDGE_AI_WORKER_CONFIG_DIR") or (Path.home() / ".config" / "ai-worker")
-).expanduser()
-CLAUDE_USAGE_PROBE = (os.environ.get("DEVBRIDGE_CLAUDE_USAGE_PROBE") or "1").strip().lower() not in ("0", "false", "no", "off")
+_AGY_PROVIDERS = [p for p in enabled_providers() if p.kind == "agy"]
+DEFAULT_MODEL = (_AGY_PROVIDERS[0].model if _AGY_PROVIDERS and _AGY_PROVIDERS[0].model else "gemini-4-neon-high")
+USAGE_CACHE_FILE = STATE_DIR / "usage-neon.json"
 
 
 def agy_env() -> dict[str, str]:
     """Build environment for headless `agy` execution.
 
-    When devbridge runs as a background service without an interactive logon
-    session (e.g. a Windows scheduled task), the OS credential store may be
-    unavailable. If the user signed in via `agy login --no-browser`, agy keeps the
-    token in file-based storage and selects it when an SSH session env var is
-    present, so we emulate one in that case.
+    On Windows S4U Scheduled Tasks (no interactive logon session), OS Credential
+    Manager returns ERROR_NO_SUCH_LOGON_SESSION. When the user signed in via
+    `agy login --no-browser` over SSH, agy stores the token in file-based storage
+    (`~/.gemini/antigravity-cli/antigravity-oauth-token-unified`) and selects it
+    when an SSH session env var is present.
     """
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
@@ -253,10 +249,7 @@ def run_agy(
         return AgyResult(
             text=None,
             conversation_id=conversation_id,
-            error=(
-                "agy CLI が見つかりません。ブリッジを動かすマシンに Antigravity CLI を公式手順でインストールし、"
-                "PATH を通すか `.env` の `AGY_EXE` に実行ファイルのフルパスを指定してください。"
-            ),
+            error="agy CLI が見つかりません。nv 上で `irm https://antigravity.google/cli/install.ps1 | iex` を実行してください。",
         )
 
     effective_prompt = prompt
@@ -445,10 +438,7 @@ def run_agy(
         return AgyResult(
             text=None,
             conversation_id=cid,
-            error=(
-                "agy のログインが切れています。ブリッジを動かしているユーザーで `agy login`"
-                "（SSH 経由なら `agy login --no-browser`）を実行して再ログインしてください。"
-            ),
+            error="agy のログインが切れています。nv 上で `agy` を対話起動して再ログインしてください。",
         )
 
     if proc_holder is not None and proc_holder.get("aborted"):
@@ -480,25 +470,20 @@ def run_agy(
 
 
 def _parse_iso_epoch(iso: str | None) -> float | None:
-    if not iso:
-        return None
-    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S.%fZ"):
-        try:
-            return datetime.strptime(iso, fmt).replace(tzinfo=timezone.utc).timestamp()
-        except ValueError:
-            continue
-    return None
+    """Accepts `Z` and `+00:00` offsets (the old strptime-only parser returned None for
+    Anthropic's `...+00:00` timestamps, leaving `resets_epoch=null`)."""
+    return parse_iso_epoch(iso)
 
 
 def render_bar(pct: float, width: int = 10) -> str:
-    """Render remaining percentage (0..100) as a block bar."""
+    """Render remaining percentage (0..100) as a block bar like AIASIC."""
     clamped = max(0.0, min(100.0, float(pct)))
     filled = round(width * clamped / 100.0)
     return "█" * filled + "░" * (width - filled)
 
 
 def fetch_usage_data(agy_exe: str | None = None) -> dict[str, Any] | None:
-    """Query `agy --print=/usage --output-format json` and cache to <state>/usage-agy.json."""
+    """Query `agy --print=/usage --output-format json` and cache to .state/usage-neon.json."""
     exe = find_agy(agy_exe)
     if not exe:
         return None
@@ -571,77 +556,10 @@ def get_usage_data(agy_exe: str | None = None, max_age_sec: float = 900.0, force
 
 
 
-CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
-_CLAUDE_CLI_VER: str | None = None
-
-
-def _claude_cli_version() -> str:
-    global _CLAUDE_CLI_VER
-    if _CLAUDE_CLI_VER:
-        return _CLAUDE_CLI_VER
-    try:
-        out = subprocess.run(["claude", "--version"], capture_output=True, text=True, timeout=10).stdout
-        _CLAUDE_CLI_VER = out.split()[0] if out.strip() else "2.1.353"
-    except Exception:
-        _CLAUDE_CLI_VER = "2.1.353"
-    return _CLAUDE_CLI_VER
-
-
-def _fetch_claude_oauth_usage(config_dir: Path, cache_file: Path, *, max_age_sec: float = 600.0) -> dict[str, Any] | None:
-    """Read-only OAuth usage query for a Claude Code subscription login (cached)."""
-    now = time.time()
-    cached = read_json(cache_file, None)
-    if isinstance(cached, dict) and now - float(cached.get("captured_at") or 0.0) < max_age_sec:
-        return cached
-    if not CLAUDE_USAGE_PROBE:
-        return cached if isinstance(cached, dict) else None
-
-    cred = config_dir / ".credentials.json"
-    if not cred.exists():
-        return cached if isinstance(cached, dict) else None
-    try:
-        oauth = json.loads(cred.read_text(encoding="utf-8")).get("claudeAiOauth") or {}
-    except Exception:
-        return cached if isinstance(cached, dict) else None
-
-    tok, exp = oauth.get("accessToken"), oauth.get("expiresAt")
-    if not tok or (exp and float(exp) / 1000.0 < now + 60):
-        return cached if isinstance(cached, dict) else None
-
-    req = urllib.request.Request(
-        CLAUDE_USAGE_URL,
-        headers={
-            "Accept": "application/json",
-            "Authorization": f"Bearer {tok}",
-            "anthropic-beta": "oauth-2025-04-20",
-            "User-Agent": f"claude-cli/{_claude_cli_version()} (external, cli)",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            data = json.loads(r.read() or b"{}")
-    except Exception:
-        return cached if isinstance(cached, dict) else None
-
-    rec: dict[str, Any] = {
-        "updated": datetime.now().strftime("%m/%d %H:%M"),
-        "captured_at": now,
-    }
-    for key in ("five_hour", "seven_day"):
-        w = data.get(key) or {}
-        pct = w.get("utilization", w.get("used_percentage"))
-        if pct is None:
-            continue
-        ep = _parse_iso_epoch(w.get("resets_at"))
-        rec[key] = {
-            "used_percentage": float(pct),
-            "resets_epoch": ep,
-        }
-    if "five_hour" in rec or "seven_day" in rec:
-        ensure_state_dir()
-        atomic_json(cache_file, rec)
-        return rec
-    return cached if isinstance(cached, dict) else None
+def _fetch_claude_oauth_usage(account: str, *, max_age_sec: float = 600.0) -> dict[str, Any] | None:
+    """OAuth usage for a `claude_oauth` provider (delegates to the canonical quota_board fetcher)."""
+    rec = fetch_claude_usage(account, max_age_sec=max_age_sec)
+    return rec if (rec.get("five_hour") or rec.get("seven_day")) else None
 
 
 def _format_quota_pair(prefix: str, u: dict[str, Any] | None, *, width: int, now: float) -> list[str]:
@@ -674,8 +592,20 @@ def _format_quota_pair(prefix: str, u: dict[str, Any] | None, *, width: int, now
     return out
 
 def _worker_status_rows(now: float, width: int = 10, *, force_claude: bool = False) -> list[str]:
-    """Build Claude CLI quota bars + other worker backends' cooldown status (from ai-worker state)."""
-    state_file = AI_WORKER_CONFIG_DIR / "state.json"
+    """Build quota bars for `claude_oauth` providers + ready/cooldown rows for `api_key` providers."""
+    cfg_dir = worker_state_dir()
+    secrets_file = cfg_dir / "secrets.env"
+    state_file = cfg_dir / "state.json"
+    if not secrets_file.exists() and not state_file.exists():
+        return []
+
+    secrets: dict[str, str] = {}
+    if secrets_file.exists():
+        for line in secrets_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if s and not s.startswith("#") and "=" in s:
+                k, v = s.split("=", 1)
+                secrets[k.strip()] = v.strip().strip("\"'")
     st_backends: dict[str, Any] = {}
     if state_file.exists():
         try:
@@ -686,26 +616,27 @@ def _worker_status_rows(now: float, width: int = 10, *, force_claude: bool = Fal
     rows: list[str] = []
     max_age = 0.0 if force_claude else 600.0
 
-    # Claude Code subscription logins: real 5h/1w quota bars via OAuth usage endpoint
-    claude_names: set[str] = set()
-    for name, label, cdir, cache_name in CLAUDE_BACKENDS:
-        claude_names.add(name)
-        if not cdir.exists():
+    # claude_oauth providers: real 5h/1w quota bars via the Anthropic oauth/usage API
+    for p in enabled_providers():
+        if p.kind != "claude_oauth":
             continue
-        u = _fetch_claude_oauth_usage(cdir, STATE_DIR / cache_name, max_age_sec=max_age)
-        bar_lines = _format_quota_pair(name[:5], u, width=width, now=now)
+        account = p.id.split("-")[-1] if "-" in p.id else p.id
+        u = _fetch_claude_oauth_usage(account, max_age_sec=max_age)
+        bar_lines = _format_quota_pair(p.label or account.capitalize(), u, width=width, now=now)
         if bar_lines:
             rows.extend(bar_lines)
 
-    # Other worker backends (no remaining-% endpoint): compact ready/cooldown + call count
+    # api_key providers (no remaining-% endpoint): compact ready/cooldown + calls
     api_rows: list[str] = []
-    for name, info in sorted(st_backends.items()):
-        if name in claude_names or not isinstance(info, dict):
+    for p in enabled_providers():
+        if p.kind != "api_key" or not p.env_key:
             continue
+        ready = bool(secrets.get(p.env_key))
+        info = st_backends.get(p.id) or {}
         calls = int(info.get("calls", 0))
         cd = max(0, int(info.get("cooldown_until", 0)) - int(now))
-        st_str = f"cooldown {cd // 60}m" if cd > 0 else "ready"
-        api_rows.append(f"{name[:9]:<9} {st_str:<10} ({calls})")
+        st_str = f"cooldown {cd // 60}m" if cd > 0 else ("ready" if ready else "unconfigured")
+        api_rows.append(f"{p.id:<9} {st_str:<10} ({calls})")
 
     if rows and api_rows:
         rows.append("")
@@ -714,7 +645,7 @@ def _worker_status_rows(now: float, width: int = 10, *, force_claude: bool = Fal
 
 
 def format_usage_bars(u: dict[str, Any] | None, *, width: int = 10, now_ts: float | None = None) -> str:
-    """Format the main agent's 5h & 1w remaining quota as aligned progress bars."""
+    """Format Neon 5h & 1w remaining quota as aligned progress bars (AIASIC style)."""
     if not u or not (u.get("five_hour") or u.get("seven_day")):
         return "-# Quota unavailable (`!usage`)"
 
@@ -726,14 +657,14 @@ def format_usage_bars(u: dict[str, Any] | None, *, width: int = 10, now_ts: floa
     for key, label in (("five_hour", "5h"), ("seven_day", "1w")):
         v = u.get(key)
         if not v:
-            rows.append(f"{USAGE_LABEL} {label} ―")
+            rows.append(f"Neon {label} ―")
             continue
         if v.get("remaining_percentage") is not None:
             left = float(v["remaining_percentage"])
         elif v.get("used_percentage") is not None:
             left = 100.0 - float(v["used_percentage"])
         else:
-            rows.append(f"{USAGE_LABEL} {label} ―")
+            rows.append(f"Neon {label} ―")
             continue
 
         ep = v.get("resets_epoch")
@@ -748,7 +679,7 @@ def format_usage_bars(u: dict[str, Any] | None, *, width: int = 10, now_ts: floa
         else:
             reset_str = ""
 
-        rows.append(f"{USAGE_LABEL} {label} {render_bar(left, width)}{left:>4.0f}%{reset_str}")
+        rows.append(f"Neon {label} {render_bar(left, width)}{left:>4.0f}%{reset_str}")
 
     worker_rows = _worker_status_rows(now, width=width)
     if worker_rows:

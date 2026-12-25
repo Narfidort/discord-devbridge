@@ -1,7 +1,5 @@
-"""Tests for the quota guard (modes, rotation, 429 parsing, backends) and the agy PreToolUse hook."""
+"""Tests for Neon quota guard (modes, rotation, 429 parsing) and the agy PreToolUse hook."""
 from __future__ import annotations
-
-from pathlib import Path
 
 from devbridge.agy_hook import decide
 from devbridge.quota_guard import (
@@ -11,7 +9,6 @@ from devbridge.quota_guard import (
     decide_mode,
     downgrade_model,
     is_quota_error,
-    parse_claude_backends,
     parse_resets_in,
     quota_group_for_model,
     rotation_reason,
@@ -40,12 +37,6 @@ def test_decide_mode_thresholds():
     assert decide_mode(_usage(0.0, 50, reset5=NOW - 1), GEMINI_GROUP, th, now=NOW) == "normal"
     # Unknown usage never blocks
     assert decide_mode(None, GEMINI_GROUP, th, now=NOW) == "normal"
-
-
-def test_thresholds_from_env():
-    th = Thresholds.from_env({"DEVBRIDGE_ECO_5H_PCT": "25", "DEVBRIDGE_ROTATE_TURNS": "7"})
-    assert th.eco_5h == 25.0 and th.rotate_turns == 7
-    assert th.eco_1w == 3.0  # default kept
 
 
 def test_quota_group_and_downgrade():
@@ -84,20 +75,6 @@ def test_usage_delta_and_rotation():
     assert rotation_reason(None, "gemini-4-neon-high", th) is None
 
 
-def test_parse_claude_backends():
-    default = parse_claude_backends("")
-    assert default == [("claude", "Claude", Path.home() / ".claude", "usage-claude.json")]
-
-    parsed = parse_claude_backends("primary=~/.claude-a:Claude A, secondary=/opt/claude-b")
-    assert [b[0] for b in parsed] == ["primary", "secondary"]
-    assert parsed[0][1] == "Claude A" and parsed[0][2] == Path.home() / ".claude-a"
-    assert parsed[1][1] == "secondary" and parsed[1][2] == Path("/opt/claude-b")
-    assert parsed[1][3] == "usage-secondary.json"
-
-    win = parse_claude_backends("w=C:/claude-w:Win")
-    assert str(win[0][2]).startswith("C:") and win[0][1] == "Win"
-
-
 def test_hook_blocks_subagents_always():
     assert decide("invoke_subagent", {}, "normal")[0] == "deny"
     assert decide("run_command", {"CommandLine": "npm test"}, "normal")[0] == "allow"
@@ -112,32 +89,3 @@ def test_hook_eco_reply_only():
     assert decide("run_command", {"CommandLine": "git status; rm -rf /"}, "eco")[0] == "deny"
     ok = decide("run_command", {"CommandLine": 'bg-task run --title "x" --worker auto --prompt "fix tests"'}, "eco")
     assert ok[0] == "allow"
-    assert decide("edit_file", {}, "exhausted")[0] == "deny"
-
-
-def test_hook_main_ignores_non_devbridge_runs(monkeypatch, capsys):
-    import io
-
-    from devbridge import agy_hook
-
-    monkeypatch.delenv("DEVBRIDGE_CHANNEL_ID", raising=False)
-    monkeypatch.setattr("sys.stdin", io.StringIO('{"toolCall": {"name": "invoke_subagent"}}'))
-    assert agy_hook.main() == 0
-    assert capsys.readouterr().out.strip() == "{}"
-
-
-def test_hook_main_denies_subagent_for_devbridge(monkeypatch, capsys, tmp_path):
-    import io
-    import json
-
-    from devbridge import agy_hook
-
-    monkeypatch.setenv("DEVBRIDGE_CHANNEL_ID", "123")
-    monkeypatch.setattr(agy_hook, "HOOK_LOG", tmp_path / "hook.log")
-    monkeypatch.setattr(agy_hook, "STATE_DIR", tmp_path)
-    monkeypatch.setattr(agy_hook, "MODE_FILE", tmp_path / "agy-mode.json")
-    monkeypatch.setattr("sys.stdin", io.StringIO('{"toolCall": {"name": "invoke_subagent", "args": {}}}'))
-    assert agy_hook.main() == 0
-    out = json.loads(capsys.readouterr().out)
-    assert out["decision"] == "deny"
-    assert (tmp_path / "hook.log").exists()

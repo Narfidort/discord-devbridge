@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "domains": {
+    "global": {
+      "channels": ["REPLACE_WITH_GLOBAL_CHANNEL_ID"],
+      "owned_paths": ["~", "/srv/devbridge"],
+      "can_borrow_mut": true
+    },
+    "my-app": {
+      "channels": ["REPLACE_WITH_PROJECT_CHANNEL_ID"],
+      "owned_paths": ["~/projects/my-app"],
+      "can_borrow_mut": false
+    }
+  },
+  "owner_only": {
+    "protected_paths": [
+      "/srv/my-production-service"
+    ]
+  }
+}

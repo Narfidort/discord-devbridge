@@ -229,6 +229,30 @@ DEVBRIDGE_SERVICE_NAME=my-app.service
 > `DEVBRIDGE_*` の値は起動時に環境変数として子プロセス（`agy`・フック・`bg-task`）へも引き継がれます。
 > `DISCORD_BOT_TOKEN` などの秘密情報は引き継がれません。
 
+### 6-3. `harness.toml` と `ownership.json`（複数プロジェクト・複数 AI プラン・所有権モデルを使うなら）
+
+単一プロジェクト・単一 AI プランだけなら、ここまでの `.env` 設定だけで動きます。
+以下は任意ですが、**プロジェクトを増やす・AI プランを複数使う・書き込み権限をドメインごとに分けたい**
+場合に設定してください（詳細は [アーキテクチャ](architecture.md) 参照）。
+
+```bash
+cp harness.example.toml harness.toml
+$EDITOR harness.toml   # [[providers]] に自分の契約プランを並べる（agy / claude_oauth / api_key / command）
+
+cp ownership.example.json ownership.json
+$EDITOR ownership.json # domains.<name>.channels に Discord チャンネル ID を設定
+```
+
+- `harness.toml` が存在すれば `.env` の `DEVBRIDGE_*` 設定より優先されます（`DEVBRIDGE_CONFIG_PATH`
+  で場所を変更可）。存在しなければ自動的に `.env` + 汎用デフォルトにフォールバックするため、
+  後から追加しても既存の `.env` 運用は壊れません
+- `ownership.json` が存在しなければ、`global` ドメインのみ・書き込み常に許可の最小構成になります
+  （所有権チェックを使わない場合は作成不要）
+- どちらのファイルも **秘密情報は含みません** が、環境ごとの個人設定のため `.gitignore` 対象です。
+  リポジトリにコミットされるのは `harness.example.toml` / `ownership.example.json` のテンプレートのみです
+- `!p add` でプロジェクトチャンネルを追加すると、所有ドメインが `ownership.json` に自動登録されます
+  （手で書いた場合はそのドメインを編集・削除しません）
+
 ---
 
 ## 7. `check` で疎通確認・`setup` でレイアウト作成
@@ -287,6 +311,8 @@ Discord の `#main` で `!status` を送り、返信があれば成功です。`
 
 ## 8. 裏ジョブとワーカーの準備（任意）
 
+### 8-1. bg-task とワーカー
+
 エージェントは長い作業を `bg-task` で裏ジョブ化できます。
 
 ```bash
@@ -314,6 +340,40 @@ DEVBRIDGE_CLAUDE_BACKENDS=primary=~/.claude-primary:Claude Primary,secondary=~/.
 
 各ディレクトリには `CLAUDE_CONFIG_DIR=<dir> claude` で事前にログインしておきます。
 未設定の場合は既定の `~/.claude` を 1 つだけ使います。
+
+`harness.toml` を使う場合は、各 Claude ログインを `[[providers]]` に `kind = "claude_oauth"` で
+1 プランずつ並べてください（`harness.example.toml` の例 3 を参照）。
+
+### 8-2. 承認ゲート・監査ログ・Persistent Work Loop（任意・推奨）
+
+`ownership.json` を設定した場合、所有外への書き込みや高位権限コマンドはエージェントから拒否
+されます。拒否を一時的に解除する・何が起きたかを追跡する・並列タスクを維持し続ける、の 3 つは
+追加設定なしでそのまま使えます（状態ファイルは起動時に自動作成）。
+
+```bash
+# 承認: ops-req が届いたら Discord で
+!approve REQ-007 ttl=30m uses=1     # 時限グラントを発行
+!deny REQ-007 理由                  # 却下
+!approvals                          # 有効なグラント一覧
+!revoke AP-003                      # 即時取消
+
+# 監査ログ
+!audit 24h                          # 直近24時間の要約（省略時も既定24h）
+python -m devbridge.audit query --hours 24 --type access --decision deny   # CLI から生ログ確認
+
+# Persistent Work Loop（並列タスクを目標達成まで維持）
+!loop new 3 "決済モジュールのテストを全部直す"
+!loop add L1a2b3 "pytest -q を通す" after:L1a2b2
+!loop status
+```
+
+- 承認の発行・取消はオーナー専用です。`python -m devbridge.approval ...` を
+  `DEVBRIDGE_CHANNEL_ID` が設定された（＝エージェント実行中の）シェルから呼んでも拒否されます
+- `!loop` の reconcile（生存監視・リトライ・補充要求）はブリッジのポーリングサイクルに統合されています。
+  ブリッジを起動せずループ単体を回したい場合は `python -m devbridge.loop_engine run --interval 30`
+  を別プロセスとして常駐させてください
+- 状態ファイル（`.state/approvals.json` / `.state/audit.jsonl` / `.state/loops.json`）は
+  エージェントから編集できません（`agy_hook.py` がガバナンスパスとして常に拒否）
 
 ---
 
@@ -355,6 +415,11 @@ Discord からは `!logs`（ブリッジログ末尾）、`!status`、`!usage`�
 | `projects.json` | `!p add` で登録したプロジェクト |
 | `layout.json` | 作成したカテゴリ/チャンネル ID |
 | `bg_jobs.json` / `bg_logs/` | 裏ジョブの台帳とログ |
+| `loops.json` | Persistent Work Loop の状態（ループ・タスク・補充要求） |
+| `approvals.json` | 承認ゲートの時限グラント（エージェントからは編集不可） |
+| `audit.jsonl` | 構造化監査ログ（エージェントからは編集不可） |
+| `requests.json` | ops-req（ドメイン間の通達） |
+| `locks.json` | ops-lock（TTL 付き排他ロック） |
 | `agy-mode.json` | 現在のクォータモード（フックと共有） |
 | `usage-*.json` | 利用枠キャッシュ |
 | `attachments/` | Discord から受信した添付ファイル |
@@ -381,12 +446,19 @@ Discord からエージェントに devbridge 自身を修正させた場合は�
 ## 11. セキュリティ注意事項
 
 - **Bot トークン = サーバのシェル** です。漏れたら即座に Developer Portal で Reset Token してください
-- `.env` は `chmod 600`、`.state/` もリポジトリ外に出さない（`.gitignore` 済み）
+- `.env` / `harness.toml` / `ownership.json` は `chmod 600`、`.state/` もリポジトリ外に出さない
+  （いずれも `.gitignore` 済み。コミットされるのは `*.example.*` テンプレートのみ）
 - Bot は **自分だけがいるプライベートサーバー** に招待し、Public Bot を OFF に
 - `DISCORD_OWNER_ID` を必ず自分の ID に。複数人で使う設計にはなっていません
 - ブリッジ専用ユーザーで動かし、本番データ・`sudo` へのアクセスは最小限に。必要なら sudoers で特定コマンドだけ許可
-- 各プロジェクトに [`AGENTS.md`](../AGENTS.md.example) を置き、触ってはいけないサービス・ポート・データを明文化
-- `DEVBRIDGE_SAFETY_RULES` はすべてのシステムプロンプトに入ります。最重要ルールを 1 行で
+- 各プロジェクトに [`AGENTS.md`](../AGENTS.md.example) を置き、触ってはいけないサービス・ポート・データを明文化。
+  本番領域は `ownership.json` の `owner_only.protected_paths` にも登録し、所有権モデルでハードに拒否する
+- `DEVBRIDGE_SAFETY_RULES`（または `harness.toml` の `instance.safety_rules` / `safety_rules_file`）は
+  すべてのシステムプロンプトに入ります。最重要ルールを 1 行で
+- 承認グラント（`!approve`）の発行・取消は常にオーナー側専用です。エージェント実行中
+  （`DEVBRIDGE_CHANNEL_ID` が設定された状態）からの承認 CLI 呼び出しは `agy_hook.py` が拒否します
+- `.state/approvals.json` / `.state/audit.jsonl` はエージェントから編集できません。バックアップ時も
+  この 2 ファイルが改ざんされていないことを確認してください
 - `[ATTACH: ...]` は作業ディレクトリ配下のファイルのみ・`.env` は常に拒否されますが、機密ファイルを作業ディレクトリに置かないこと
 - 添付ファイルは `.state/attachments/` に保存されます。定期的に掃除してください
 - Claude の利用量表示（`DEVBRIDGE_CLAUDE_USAGE_PROBE=1`）は、ローカルの Claude Code 認証情報を使って利用状況 API に問い合わせます。不要なら `0` に
@@ -414,3 +486,7 @@ Discord からエージェントに devbridge 自身を修正させた場合は�
 | 自動再起動されない | systemd ユニットが `Restart=always` か。`<state>/bridge.stop` が残っていないか |
 | `devbridge/` 編集後に「構文エラーのため再起動を保留」 | エージェントに修正させるか、手で直して `!restart` |
 | 1 つのチャンネルだけ応答がおかしい | そのチャンネルで `!reset`（会話セッションを作り直す） |
+| 書き込みが `devbridge borrow-check: ... はどのドメインにも属さない領域` で拒否される | `ownership.json` に該当パスを `owned_paths` として登録するか、`!p add` でチャンネルごと登録 |
+| `!approve` してもまだ拒否される | 対象パスに別チャンネルの `ops-lock` が生きていないか `!locks` で確認（ロック競合は承認より優先） |
+| `ERROR: 承認操作はオーナー側専用です` | `python -m devbridge.approval ...` をエージェント実行中のシェル（`DEVBRIDGE_CHANNEL_ID` 設定済み）から呼んでいないか確認 |
+| `!loop` のタスクが積まれたまま進まない | `!loop status <id>` で `quota mode`／`effective_concurrency` を確認。枠切れ(`exhausted`)なら枠回復待ちで自動再開 |

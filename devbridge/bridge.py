@@ -1,12 +1,18 @@
-"""Discord smartphone dev control plane (multi-project, branch-style conversations).
+"""Discord control plane (devbridge): smartphone-first agent bridge with ownership model.
+
+Instance-specific settings (instance name, default project / workspace, safety
+rules, monitored services, loop + verification settings) all come from
+`devbridge.config.load_config()` (harness.toml, or the legacy `.env` fallback).
 
 Commands:
-  python -m devbridge.bridge setup   # Organize Discord server categories/channels & dashboard
-  python -m devbridge.bridge serve   # Run persistent daemon (e.g. under systemd)
-  python -m devbridge.bridge once    # Process pending messages once and exit
-  python -m devbridge.bridge check   # Verify .env, Discord connectivity, and agy CLI
-  python -m devbridge.bridge usage   # Show Antigravity quota
-  python -m devbridge.bridge reset   # Reset stored agy conversation IDs
+  python -m devbridge.bridge setup           # Organize Discord server categories/channels & dashboard
+  python -m devbridge.bridge serve           # Run persistent daemon (systemd devbridge.service)
+  python -m devbridge.bridge once            # Process pending messages once and exit
+  python -m devbridge.bridge check           # Verify .env, Discord connectivity, and agy CLI
+  python -m devbridge.bridge usage           # Show Antigravity quota
+  python -m devbridge.bridge reset           # Reset stored agy conversation IDs
+  python -m devbridge.bridge status-preview  # Render the 2 #status boards locally (no Discord post)
+  python -m devbridge.bridge status-refresh  # Force-update the 2 pinned #status boards once
 """
 from __future__ import annotations
 
@@ -36,16 +42,37 @@ from .agy_runner import (
     get_usage_data,
     run_agy,
 )
+from .approval import (
+    DEFAULT_TTL as APPROVAL_DEFAULT_TTL,
+    MAX_TTL as APPROVAL_MAX_TTL,
+    MIN_TTL as APPROVAL_MIN_TTL,
+    ApprovalError,
+    approve_request,
+    deny_request,
+    format_approvals_summary,
+    list_approvals,
+    revoke_approval,
+)
+from .audit import format_audit_summary, safe_log_event, summarize_audit
 from .bg_jobs import (
-    claim_unnotified_jobs,
+    ack_notified,
+    claim_unnotified_batch,
     consume_bg_context,
     format_bg_completion_prompt,
     format_jobs_list,
     format_plain_completion,
+    get_jobs,
     kill_job,
 )
+from .config import HarnessConfig, load_config
+from .loop_engine import (
+    LoopEngine,
+    format_outbox_prompt,
+    handle_loop_command,
+    parse_loop_command,
+)
+from .verifier import audit_verification, format_verification_feedback, run_verification
 from .quota_guard import (
-    CLAUDE_BACKENDS,
     MODE_LABEL,
     Thresholds,
     decide_mode,
@@ -65,60 +92,72 @@ from .common import (
     STATE_DIR,
     atomic_json,
     ensure_state_dir,
-    env_path,
-    export_env,
     load_env,
     log,
     read_json,
+    display_width,
     touch_alive,
 )
 from .discord_api import DiscordClient
 from .gateway import GatewayWatcher
-from .layout import load_layout, post_deploy_log, setup_guild_layout, update_dashboard
+from .layout import (
+    build_system_board,
+    host_info,
+    load_layout,
+    post_deploy_log,
+    service_states,
+    setup_guild_layout,
+    status_services,
+    update_status_boards,
+)
+from .bg_jobs import list_jobs
+from .locks import format_locks_summary, list_locks
+from .ownership import (
+    format_ownership_summary,
+    load_ownership,
+    register_project,
+    resolve_domain,
+    unregister_project,
+    writable_paths,
+)
+from .quota_board import build_quota_board
+from .requests_queue import format_pending_for_prompt, format_requests_summary, list_requests
 
 STATE_FILE = STATE_DIR / "bridge.json"
 PROJECTS_FILE = STATE_DIR / "projects.json"
+DEFAULT_PROJECTS_DIR = Path.home() / "projects"
 STOP_FILE = STATE_DIR / "bridge.stop"
 ATTACH_DIR = STATE_DIR / "attachments"
 
 POLL_INTERVAL_SEC = 15.0
 DASHBOARD_REFRESH_SEC = 180.0
-MAX_PARALLEL = int(os.environ.get("DEVBRIDGE_MAX_PARALLEL", "100") or "100")
-# Exit code used for self-reload after devbridge/ code changes. Run under a supervisor
-# that restarts the process (e.g. systemd `Restart=always`, see deploy/devbridge.service.example).
-EXIT_RESTART = 42
-DEVBRIDGE_PKG_DIR = Path(__file__).resolve().parent
+MAX_PARALLEL = int(os.environ.get("BRIDGE_MAX_PARALLEL", "100") or "100")
+EXIT_RESTART = 42  # Recognized by the service wrapper (systemd Restart=) for an immediate restart
+MAX_DELIVERY_ATTEMPTS = 3  # agent re-tries for a loop outbox notification before a plain Discord fallback
+ROOM_KINDS = ("project", "global")
 
 ATTACH_RE = re.compile(r"\[ATTACH:\s*([^\]]+?)\s*\]")
 NON_WEB_MD_LINK_RE = re.compile(
     r"\[([^\]]+)\]\((?:file|ftp|ftps|sidecar)://[^)\s]+\)",
     re.IGNORECASE,
 )
+BARE_FILE_URL_RE = re.compile(r"(?<![`\w])file://(/[^\s)`]+)", re.IGNORECASE)
+DEEP_HEADING_RE = re.compile(r"^[ \t]{0,3}#{4,6}[ \t]+(.+?)[ \t#]*$", re.MULTILINE)
+HRULE_RE = re.compile(r"^[ \t]{0,3}(?:-[ \t]*){3,}$|^[ \t]{0,3}(?:\*[ \t]*){3,}$|^[ \t]{0,3}(?:_[ \t]*){3,}$", re.MULTILINE)
 
-DEFAULT_SAFETY_RULES = (
-    "オーナーの明示指示なく既存サービスの停止・再起動・ポート変更、"
-    "`.env` や認証情報・顧客データの公開や外部送信を行わないこと。"
-)
-AGENT_DESC = "Antigravity CLI / agy"
+AGENT_LABELS = {"agy": "Antigravity CLI", "claude": "Claude Code CLI", "command": "CLI エージェント"}
 
 
-@dataclass
-class PromptConfig:
-    """Environment-specific values injected into the system prompt templates."""
+def agent_label(cfg: HarnessConfig | None = None) -> str:
+    cfg = cfg or load_config()
+    return AGENT_LABELS.get(cfg.runtime.primary_adapter, cfg.runtime.primary_adapter or "CLI エージェント")
 
-    server_label: str = "this server"
-    safety_rules: str = DEFAULT_SAFETY_RULES
-    deploy_hint: str = ""
 
-    @classmethod
-    def from_env(cls, env: dict[str, str] | None = None) -> "PromptConfig":
-        e = env if env is not None else dict(os.environ)
-        deploy_cmd = (e.get("DEVBRIDGE_DEPLOY_CMD") or "").strip()
-        return cls(
-            server_label=(e.get("DEVBRIDGE_SERVER_LABEL") or "").strip() or socket.gethostname() or "this server",
-            safety_rules=(e.get("DEVBRIDGE_SAFETY_RULES") or "").strip() or DEFAULT_SAFETY_RULES,
-            deploy_hint="（デプロイはオーナーの `!deploy` コマンドで実行される）" if deploy_cmd else "",
-        )
+def normalize_kind(kind: str | None) -> str:
+    """Room kinds are `project` | `global`. Anything else (legacy per-deployment kinds
+    persisted by older versions) is read back as `project`, so old state never breaks."""
+    k = str(kind or "").strip().lower()
+    return k if k in ROOM_KINDS else "project"
 
 
 @dataclass
@@ -127,9 +166,36 @@ class Room:
     name: str
     is_thread: bool
     parent_id: str | None = None
-    cwd: Path = ROOT
-    kind: str = "default"  # "default" (main project) | "global" | "project"
-    project_name: str = "default"
+    cwd: Path | None = None  # None -> harness.toml instance.default_workspace
+    kind: str = "project"  # "project" | "global" (legacy values are normalized to "project")
+    project_name: str = ""  # "" -> harness.toml instance.default_project
+    domain: str | None = None  # ownership domain (threads inherit the parent's)
+
+    def __post_init__(self) -> None:
+        self.kind = normalize_kind(self.kind)
+        if self.cwd is None or not self.project_name:
+            inst = load_config().instance
+            if self.cwd is None:
+                self.cwd = inst.global_workspace if self.kind == "global" else inst.default_workspace
+            if not self.project_name:
+                self.project_name = "global" if self.kind == "global" else inst.default_project
+        self.cwd = Path(self.cwd)
+
+
+def room_domain(room: Room, data: dict[str, Any] | None = None) -> str | None:
+    if room.domain:
+        return room.domain
+    return resolve_domain(room.cid, room.parent_id, data if data is not None else load_ownership())
+
+
+def room_env(room: Room) -> dict[str, str]:
+    """Env passed to agy (read by agy_hook / bg-task / ops-lock / ops-req)."""
+    return {
+        "DEVBRIDGE_CHANNEL_ID": room.cid,
+        "DEVBRIDGE_CHANNEL_NAME": room.name,
+        "DEVBRIDGE_PARENT_CHANNEL_ID": room.parent_id or "",
+        "DEVBRIDGE_DOMAIN": room_domain(room) or "",
+    }
 
 
 BG_TASK_GUIDANCE = (
@@ -143,75 +209,186 @@ BG_TASK_GUIDANCE = (
 POLICY_NORMAL = (
     "[devbridge 運用ルール] サブエージェント/スウォームは使用禁止（フックで拒否される）。"
     "数分以上かかる実装・調査・検証は自分で抱え込まず "
-    "`bg-task run --title \"<名前>\" --worker auto --prompt \"<指示>\"` で裏ワーカー（他の AI CLI）に委任し、"
+    "`bg-task run --title \"<名前>\" --worker auto --prompt \"<指示>\"` で ai-worker（Claude Max/Pro 等）に委任し、"
     "あなたは方針決め・指示・結果確認・要約に徹すること。会話履歴が長いほど毎回の消費が増えるので、返答は簡潔に。"
 )
 POLICY_ECO = (
-    "[devbridge 省エネモード] メインエージェント（agy）の残量が少ない（{detail}）。今回は応答のみ："
-    "手元の情報と読み取りで答えられる範囲で簡潔に答え、編集・実行が必要な作業は裏ワーカーに委任すること"
+    "[devbridge 省エネモード] Neon の残量が少ない（{detail}）。今回は応答のみ："
+    "手元の情報と読み取りで答えられる範囲で簡潔に答え、編集・実行が必要な作業は ai-worker に委任すること"
     "（それ以外のツールはフックで拒否される）。"
 )
 
 
-def build_fallback_preamble(room: Room, cfg: PromptConfig | None = None) -> str:
-    """Preamble for Claude Code CLI acting on behalf of agy while agy quota is exhausted."""
-    base = build_system_preamble(room, cfg).replace(AGENT_DESC, "Claude Code / agy の代行")
+def build_fallback_preamble(room: Room) -> str:
+    """Preamble for the fallback CLI acting on behalf of the primary agent while its quota is exhausted."""
+    base = build_system_preamble(room).replace(f"（{agent_label()}）", "（フォールバック CLI による代行）")
     return (
         base
-        + "\n補足: 現在はメインエージェント（agy）の利用枠が尽きているため、あなたが一時的に代行している。"
-        "Claude CLI の枠は裏ワーカーと共有の場合があるので、必要以上に長い作業は避けること。\n"
+        + "\n補足: 現在は主エージェントの利用枠が尽きているため、あなたが一時的に代行している。"
+        "フォールバック枠は ai-worker 等と共有なので、必要以上に長い作業は避けること。\n"
     )
 
 
-_STYLE_RULE = (
-    "返答はそのまま Discord に投稿される。日本語で要点から簡潔に書くこと（絵文字の多用や過剰な装飾は避け、"
-    "余白のある落ち着いた構成にすること）。ファイルパスは `file://` リンクにせず `src/main.py` のようにバッククォートで書くこと。"
+MARKDOWN_101 = (
+    "Discord Markdown 101: 見出しは `#`〜`###` のみ（`####` 以下や `---` 水平線は使わない）、"
+    "表は作らず箇条書き、固定幅が必要なら ```text ブロック（1 行 48 桁以内）、ファイルパスはバッククォート。"
 )
 
 
-def build_system_preamble(room: Room, cfg: PromptConfig | None = None) -> str:
-    """Return room-appropriate system preamble (default project vs global vs project)."""
-    cfg = cfg or PromptConfig.from_env()
-    host = cfg.server_label
-    if room.kind == "default":
-        return (
-            f"あなたはプロジェクト `{room.project_name}` の開発・運用エージェント（{AGENT_DESC}）です。\n"
-            f"稼働環境: `{host}` / 作業ディレクトリ: `{room.cwd}`\n"
-            "オーナーはスマホの Discord 個人サーバーからあなたに指示を出しています。\n\n"
-            "必須ルール:\n"
-            f"1. まず作業ディレクトリの `AGENTS.md` があればそのルールを厳守すること。安全ルール: {cfg.safety_rules}\n"
-            "2. あなたはリポジトリの編集・テスト実行・`git commit` まで最大権限で完結できる"
-            f"（`git push` やデプロイの可否は `AGENTS.md` / オーナーの方針に従う）{cfg.deploy_hint}。\n"
-            "3. ファイルを変更したら、必ずテストや構文確認を行い、自分が触ったファイルだけをコミットしてから返答すること。\n"
-            "4. ブリッジ自身（`devbridge/` 配下）を編集した場合、この返答を返した直後にブリッジが構文チェックの上で自動再起動する。"
-            "返答中に自分で devbridge を止めないこと。\n"
-            f"5. {_STYLE_RULE}\n"
-            "6. グラフや画像を Discord に添付したいときは、返答本文に `[ATTACH: 相対パス]`（例: `[ATTACH: out/chart.png]`）を含めること。\n"
-            f"7. {BG_TASK_GUIDANCE}\n"
+def build_ownership_preamble(room: Room, data: dict[str, Any] | None = None) -> str:
+    """Rust-style ownership rules for this room (domain, writable paths, &T / ops-req)."""
+    data = data if data is not None else load_ownership()
+    dom = room_domain(room, data)
+    dinfo = (data.get("domains") or {}).get(dom or "") or {}
+    protected = [str(p) for p in ((data.get("owner_only") or {}).get("protected_paths") or [])]
+    protected_txt = ", ".join(f"`{p}`" for p in protected[:6]) or "なし"
+    own = ", ".join(f"`{p}`" for p in writable_paths(dom, data)) or "なし"
+    tags = ", ".join(dinfo.get("owned_domains") or []) or "-"
+    if dinfo.get("can_borrow_mut"):
+        borrow = (
+            "あなたは `global`（`&mut` 借用可）。他ドメインのパスも編集できるが、`ops-lock` 保持中の箇所は不可。"
+            "他ドメインのファイルを編集する前に `ops-lock acquire <path> --reason \"...\"` を取り、終わったら `release` すること。"
+            f"オーナー専用領域（{protected_txt}）は明示指示とオーナー承認（`!approve`）がある時だけ触れること。"
         )
+    else:
+        borrow = (
+            "自ドメイン外のパスは `&T`（読み取り専用）。書き込み・`sudo`・`systemctl restart` 等はフックで拒否される。"
+            "他ドメインや共通基盤の変更が必要なら `ops-req submit --to <ドメイン> --title \"<件名>\" --body \"<詳細>\"` で通達し、自分では直さないこと。"
+        )
+    return (
+        "[所有権ルール（devbridge borrow-checker）]\n"
+        f"- 所有ドメイン: `{dom or '未登録'}`（担当: {tags}）\n"
+        f"- 書き込み可: {own} と `/tmp/`\n"
+        f"- {borrow}\n"
+        "- 共通機能（bg-task / ai-worker / ダッシュボード / クォータ監視 / Discord レイアウト）は `global` が唯一の実装。"
+        "各プロジェクトで重複実装しないこと。\n"
+        "- 共有資源を長時間変更する時は `ops-lock acquire` で排他し、`ops-lock list` で他の作業と衝突しないか確認すること。\n"
+        f"- {MARKDOWN_101}\n"
+    )
+
+
+def build_system_preamble(room: Room) -> str:
+    """Return room-appropriate system preamble (global vs project) + ownership rules."""
+    return _base_preamble(room) + "\n" + build_ownership_preamble(room)
+
+
+DEFAULT_SAFETY_RULE = (
+    "オーナーの明示指示なく既存サービスの停止・再起動・ポート変更、"
+    "`.env` や認証情報・顧客データ等の機密情報の公開を行わないこと。"
+)
+
+
+def _safety_rule(cfg: HarnessConfig) -> str:
+    rule = cfg.instance.resolved_safety_rules().strip()
+    return rule or DEFAULT_SAFETY_RULE
+
+
+def _base_preamble(room: Room, cfg: HarnessConfig | None = None) -> str:
+    cfg = cfg or load_config()
+    label = agent_label(cfg)
+    inst = cfg.instance
+    safety = _safety_rule(cfg).replace("\n", "\n   ")
+    style = (
+        "返答はそのまま Discord に投稿される。日本語で要点から簡潔に書くこと（絵文字の多用や過剰な装飾は避け、"
+        "余白のある落ち着いた構成にすること）。ファイルパスは `file://` リンクにせずバッククォートで書くこと。"
+    )
     if room.kind == "global":
         return (
-            f"あなたは `{host}` 上の汎用開発・運用エージェント（{AGENT_DESC}）です。\n"
+            f"あなたは `{inst.name}` インスタンスの横断開発・運用エージェント（{label}）です。\n"
             f"現在の作業ディレクトリ: `{room.cwd}`\n"
-            "オーナーはスマホの Discord 個人サーバー（#global）からあなたに指示を出しています。\n\n"
+            "オーナーはスマホの Discord（#global）からあなたに指示を出しています。\n\n"
             "必須ルール:\n"
-            f"1. `{host}` では他のサービスも稼働している可能性がある。{cfg.safety_rules}\n"
+            f"1. 安全ルール: {safety}\n"
             "2. 複数プロジェクトの調査・コード編集・スクリプト実行・サーバ確認など幅広く対応できる。\n"
-            f"3. {_STYLE_RULE}\n"
+            f"3. {style}\n"
             "4. 画像やグラフを添付したいときは、返答本文に `[ATTACH: パス]` を含めること。\n"
             f"5. {BG_TASK_GUIDANCE}\n"
         )
     return (
-        f"あなたはプロジェクト `{room.project_name}` の開発・運用エージェント（{AGENT_DESC}）です。\n"
-        f"稼働環境: `{host}` / 作業ディレクトリ: `{room.cwd}`\n"
-        "オーナーはスマホの Discord 個人サーバーからあなたに指示を出しています。\n\n"
+        f"あなたはプロジェクト `{room.project_name}` の開発・運用エージェント（{label}）です。\n"
+        f"作業ディレクトリ: `{room.cwd}`\n"
+        "オーナーはスマホの Discord からあなたに指示を出しています。\n\n"
         "必須ルール:\n"
-        f"1. 対象外サービスへの影響に注意すること。{cfg.safety_rules}\n"
+        f"1. 安全ルール: {safety}\n"
         "2. 作業ディレクトリに `AGENTS.md` 等があればその方針にも従い、変更後はテストや構文確認を行うこと。\n"
-        f"3. {_STYLE_RULE}\n"
+        f"3. {style}\n"
         "4. 画像やグラフを添付したいときは、返答本文に `[ATTACH: 相対パス]` を含めること。\n"
         f"5. {BG_TASK_GUIDANCE}\n"
     )
+
+
+# State-changing commands: re-checked against DISCORD_OWNER_ID inside `_handle_builtin`.
+OWNER_ONLY_COMMANDS = frozenset({
+    "!approve", "!deny", "!revoke", "!loop", "!deploy", "!restart", "!stop", "!abort",
+})
+
+HELP_TEXT = (
+    "## devbridge コマンド\n"
+    "### 会話・スレッド\n"
+    "- `!b <名前> [指示]` スレッド分岐\n"
+    "- `!branches` 開いているスレッド\n"
+    "- `!merge [メモ]` / `!archive` 合流・保管\n"
+    "- `!p list|add|rm` ワークスペース\n"
+    "### 作業ループ\n"
+    "- `!loop start <並列数> <目標>` 開始\n"
+    "- `!loop add <id> <指示>` タスク追加\n"
+    "- `!loop status [id]` / `!loops` 状態\n"
+    "- `!loop pause|resume|stop|done <id>`\n"
+    "- `!loop target <id> <n>` 並列数変更\n"
+    "- `!jobs [all]` 裏ジョブ一覧\n"
+    "### 承認・監査（オーナー専用）\n"
+    "- `!approve <REQ> [ttl=30m] [uses=1]`\n"
+    "- `!deny <REQ> [理由]`\n"
+    "- `!revoke <AP-ID>` 承認取消\n"
+    "- `!approvals` 有効な承認一覧\n"
+    "- `!audit [24h]` 監査サマリ\n"
+    "### 状態・運用\n"
+    "- `!req [all]` · `!owner` · `!locks`\n"
+    "- `!peek [room]` · `!abort <room|job>`\n"
+    "- `!status` · `!usage` · `!mode` · `!model`\n"
+    "- `!reset` · `!deploy` · `!logs` · `!restart`"
+)
+
+LOOP_FALLBACK_HELP = "使い方: `!loop help`"
+
+_DURATION_RE = re.compile(r"^(\d+(?:\.\d+)?)([smhd]?)$", re.IGNORECASE)
+_UNIT_SEC = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def parse_duration(text: str, *, default_unit: str = "s") -> int | None:
+    """`30m` / `2h` / `90s` / `1d` / `1800` -> seconds (None if malformed or <= 0)."""
+    m = _DURATION_RE.match(str(text or "").strip())
+    if not m:
+        return None
+    unit = (m.group(2) or default_unit).lower()
+    sec = int(float(m.group(1)) * _UNIT_SEC[unit])
+    return sec if sec > 0 else None
+
+
+def parse_hours(text: str) -> float | None:
+    """`!audit` window: `24h` / `7d` / `48` (bare = hours). 1..720h, else None."""
+    sec = parse_duration(text, default_unit="h")
+    if sec is None:
+        return None
+    hours = sec / 3600
+    return hours if 1 <= hours <= 720 else None
+
+
+def verification_command(cfg: HarnessConfig, *keys: str | None) -> str | None:
+    """harness.toml `[verification.commands]` entry for the first matching key, as a shell string."""
+    for key in keys:
+        if key and cfg.verification.commands.get(key):
+            return shlex.join(cfg.verification.commands[key])
+    return None
+
+
+def deploy_script(room: Room) -> Path | None:
+    """`DEVBRIDGE_DEPLOY_SCRIPT`, else `<room cwd>/scripts/deploy.{sh,ps1}`."""
+    raw = os.environ.get("DEVBRIDGE_DEPLOY_SCRIPT", "").strip()
+    cands = [Path(raw).expanduser()] if raw else []
+    suffix = ".ps1" if os.name == "nt" else ".sh"
+    cands.append(Path(room.cwd or ROOT) / "scripts" / f"deploy{suffix}")
+    return next((c for c in cands if c.is_file()), None)
 
 
 def parse_branch_command(text: str) -> tuple[str, str] | None:
@@ -229,7 +406,7 @@ def parse_branch_command(text: str) -> tuple[str, str] | None:
 
 def _src_mtimes() -> dict[str, float]:
     out: dict[str, float] = {}
-    for p in sorted(DEVBRIDGE_PKG_DIR.glob("*.py")):
+    for p in sorted((ROOT / "devbridge").glob("*.py")):
         try:
             out[p.name] = p.stat().st_mtime
         except OSError:
@@ -238,7 +415,7 @@ def _src_mtimes() -> dict[str, float]:
 
 
 def _verify_devbridge_syntax() -> str | None:
-    for p in sorted(DEVBRIDGE_PKG_DIR.glob("*.py")):
+    for p in sorted((ROOT / "devbridge").glob("*.py")):
         try:
             py_compile.compile(str(p), doraise=True)
         except py_compile.PyCompileError as exc:
@@ -247,7 +424,12 @@ def _verify_devbridge_syntax() -> str | None:
 
 
 def sanitize_discord_markdown(text: str) -> str:
-    """Replace file:// / ftp:// markdown links (unsupported by Discord) with inline code."""
+    """Make agent output render cleanly in Discord (outside fenced code blocks only):
+
+    - `[label](file://...)` / ftp / sidecar links -> inline code; bare `file:///x` -> `` `/x` ``
+    - H4-H6 headings (`#### x`) -> `**x**` (Discord renders only #..###)
+    - standalone horizontal rules (`---`, `***`, `___`) -> blank line
+    """
 
     def _repl(m: re.Match[str]) -> str:
         label = m.group(1).strip()
@@ -255,11 +437,20 @@ def sanitize_discord_markdown(text: str) -> str:
             return label
         return f"`{label}`"
 
+    def _heading(m: re.Match[str]) -> str:
+        title = m.group(1).strip().strip("*").strip()
+        return f"**{title}**" if title else ""
+
     # Preserve fenced code blocks untouched
     parts = re.split(r"(```[\s\S]*?```)", text)
     for i in range(0, len(parts), 2):
-        parts[i] = NON_WEB_MD_LINK_RE.sub(_repl, parts[i])
-    return "".join(parts)
+        seg = NON_WEB_MD_LINK_RE.sub(_repl, parts[i])
+        seg = BARE_FILE_URL_RE.sub(lambda m: f"`{m.group(1)}`", seg)
+        seg = DEEP_HEADING_RE.sub(_heading, seg)
+        seg = HRULE_RE.sub("", seg)
+        parts[i] = seg
+    out = "".join(parts)
+    return re.sub(r"\n{4,}", "\n\n\n", out)
 
 
 def extract_attachments(text: str, base_dir: Path | None = None) -> tuple[str, list[Path]]:
@@ -284,12 +475,7 @@ def extract_attachments(text: str, base_dir: Path | None = None) -> tuple[str, l
     return cleaned, files
 
 
-def _run_short(
-    cmd: list[str],
-    timeout: int = 30,
-    env: dict[str, str] | None = None,
-    cwd: Path | None = None,
-) -> tuple[int, str]:
+def _run_short(cmd: list[str], timeout: int = 30, env: dict[str, str] | None = None) -> tuple[int, str]:
     try:
         p = subprocess.run(
             cmd,
@@ -298,7 +484,7 @@ def _run_short(
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
-            cwd=str(cwd or ROOT),
+            cwd=str(ROOT),
             env=env,
             creationflags=NO_WINDOW,
         )
@@ -321,24 +507,20 @@ class DevBridge:
         self.fallback_model = env.get("FALLBACK_CLAUDE_MODEL", "sonnet").strip() or None
         self._agy_models: list[str] = []
 
-        # Environment-specific settings (all optional, see .env.example)
-        self.project_name = (env.get("DEVBRIDGE_DEFAULT_PROJECT") or "").strip() or "default"
-        self.workspace_root = env_path(env, "DEVBRIDGE_WORKSPACE_ROOT", ROOT)
-        self.global_root = env_path(env, "DEVBRIDGE_GLOBAL_ROOT", Path.home())
-        self.projects_dir = env_path(env, "DEVBRIDGE_PROJECTS_DIR", Path.home() / "projects")
-        self.service_name = (env.get("DEVBRIDGE_SERVICE_NAME") or "").strip()
-        self.deploy_cmd = (env.get("DEVBRIDGE_DEPLOY_CMD") or "").strip()
-        self.deploy_timeout = int(env.get("DEVBRIDGE_DEPLOY_TIMEOUT_SEC", "180") or "180")
-        self.prompt_cfg = PromptConfig.from_env(env)
-
         if not all([self.token, self.guild_id, self.dev_channel_id, self.owner_id]):
             raise RuntimeError(
                 "`.env` の必須設定が不足しています: "
                 "DISCORD_BOT_TOKEN, DISCORD_GUILD_ID, DISCORD_DEV_CHANNEL_ID, DISCORD_OWNER_ID"
             )
 
+        self.cfg: HarnessConfig = load_config()
         self.discord = DiscordClient(self.token)
         self.layout: dict[str, Any] = load_layout()
+        self.loops = LoopEngine()
+        self.loop_tick_interval = max(5.0, float(self.cfg.loop.reconcile_interval_sec or 60))
+        self.last_loop_tick = 0.0
+        self.loop_tick_lock = threading.Lock()  # held while a tick runs -> ticks never overlap
+        self.loop_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="loop")
         self.started_at = time.time()
         self.boot_mtimes = _src_mtimes()
         self.state_lock = threading.RLock()
@@ -348,6 +530,7 @@ class DevBridge:
         self.restart_requested = threading.Event()
         self.stop_requested = threading.Event()
         self.last_dash_update = 0.0
+        self.dash_lock = threading.Lock()
         self.pool = ThreadPoolExecutor(max_workers=MAX_PARALLEL, thread_name_prefix="room")
 
     def load_state(self) -> dict[str, Any]:
@@ -362,6 +545,7 @@ class DevBridge:
             st.setdefault("claude_sessions", {})
             st.setdefault("claude_cooldowns", {})
             st.setdefault("quota_block", {})
+            st.setdefault("pending_delivery", {})
             return st
 
     def update_state(self, fn) -> dict[str, Any]:
@@ -381,7 +565,9 @@ class DevBridge:
             return "online", f"作業中: {names}{suffix}"
         return "idle", f"待機中 ({socket.gethostname()})"
 
-    def _is_owner(self, msg: dict[str, Any]) -> bool:
+    def _is_owner(self, msg: dict[str, Any] | None) -> bool:
+        if not msg:
+            return False
         author = msg.get("author") or {}
         if author.get("bot"):
             return False
@@ -398,14 +584,15 @@ class DevBridge:
 
     def _base_channels(self) -> list[Room]:
         channels = self.layout.get("channels") or {}
+        inst = self.cfg.instance
         rooms = [
             Room(
                 cid=self.dev_channel_id,
                 name="#main",
                 is_thread=False,
-                cwd=self.workspace_root,
-                kind="default",
-                project_name=self.project_name,
+                cwd=inst.default_workspace,
+                kind="project",
+                project_name=inst.default_project,
             )
         ]
         sandbox_cid = channels.get("sandbox")
@@ -415,9 +602,9 @@ class DevBridge:
                     cid=str(sandbox_cid),
                     name="#sandbox",
                     is_thread=False,
-                    cwd=self.workspace_root,
-                    kind="default",
-                    project_name=self.project_name,
+                    cwd=inst.default_workspace,
+                    kind="project",
+                    project_name=inst.default_project,
                 )
             )
         global_cid = channels.get("global")
@@ -427,7 +614,7 @@ class DevBridge:
                     cid=str(global_cid),
                     name="#global",
                     is_thread=False,
-                    cwd=self.global_root,
+                    cwd=inst.global_workspace,
                     kind="global",
                     project_name="global",
                 )
@@ -438,18 +625,21 @@ class DevBridge:
             if cid_s in seen_cids:
                 continue
             pname = str(info.get("name") or cid_s)
-            pcwd = Path(str(info.get("cwd") or Path.home())).expanduser()
+            pcwd = Path(str(info.get("cwd") or inst.global_workspace)).expanduser()
             rooms.append(
                 Room(
                     cid=cid_s,
                     name=f"#{pname}",
                     is_thread=False,
                     cwd=pcwd,
-                    kind="project",
+                    kind=normalize_kind(info.get("kind")),
                     project_name=pname,
                 )
             )
             seen_cids.add(cid_s)
+        own = load_ownership()
+        for r in rooms:
+            r.domain = resolve_domain(r.cid, None, own)
         return rooms
 
     def _collect_rooms(self) -> list[Room]:
@@ -460,16 +650,17 @@ class DevBridge:
             threads = self.discord.get_active_threads(self.guild_id, set(parent_map.keys()))
             for t in threads:
                 pid = str(t.get("parent_id") or self.dev_channel_id)
-                parent = parent_map.get(pid)
+                parent = parent_map.get(pid) or base[0]
                 rooms.append(
                     Room(
                         cid=str(t["id"]),
                         name=str(t.get("name") or t["id"]),
                         is_thread=True,
                         parent_id=pid,
-                        cwd=parent.cwd if parent else self.workspace_root,
-                        kind=parent.kind if parent else "default",
-                        project_name=parent.project_name if parent else self.project_name,
+                        cwd=parent.cwd,
+                        kind=parent.kind,
+                        project_name=parent.project_name,
+                        domain=parent.domain if pid in parent_map else None,
                     )
                 )
         except Exception as exc:
@@ -490,19 +681,19 @@ class DevBridge:
 
         if sub == "add":
             if len(args) < 2:
-                return "使い方: `!p add <名前> [ディレクトリパス | git URL]`\n例: `!p add my-api ~/projects/my-api`"
+                return "使い方: `!p add <名前> [ディレクトリパス | git URL]`\n例: `!p add my-app ~/projects/my-app`"
             raw_name = args[1].strip().lower()
             safe_name = re.sub(r"[^a-z0-9_-]+", "-", raw_name).strip("-")
             if not safe_name:
                 return "プロジェクト名は英数字・`-`・`_` で指定してください。"
             target_arg = args[2].strip() if len(args) >= 3 else ""
             if not target_arg:
-                cwd = self.projects_dir / safe_name
+                cwd = DEFAULT_PROJECTS_DIR / safe_name
                 cwd.mkdir(parents=True, exist_ok=True)
             elif target_arg.startswith(("http://", "https://", "git@", "ssh://")):
-                cwd = self.projects_dir / safe_name
+                cwd = DEFAULT_PROJECTS_DIR / safe_name
                 if not cwd.exists():
-                    self.projects_dir.mkdir(parents=True, exist_ok=True)
+                    DEFAULT_PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
                     rc, out = _run_short(["git", "clone", target_arg, str(cwd)], timeout=180)
                     if rc != 0:
                         return f"`git clone` failed (rc={rc}):\n```\n{out[-1000:]}\n```"
@@ -538,7 +729,13 @@ class DevBridge:
 
             projects[cid] = {"name": safe_name, "cwd": str(cwd)}
             self.save_projects(projects)
-            return f"Added `{safe_name}` → <#{cid}> (`{cwd}`)"
+            try:
+                dom, note = register_project(safe_name, cid, cwd)
+                own_line = f"\n-# ownership: `{dom}`（{note}）"
+            except Exception as exc:
+                log(f"ownership sync (add) failed: {exc}")
+                own_line = "\n-# ownership 同期に失敗しました（`!owner` で確認）"
+            return f"Added `{safe_name}` → <#{cid}> (`{cwd}`){own_line}"
 
         if sub in ("rm", "remove", "del", "delete"):
             if len(args) < 2:
@@ -549,34 +746,75 @@ class DevBridge:
                 return f"`{target}` は未登録です。`!p list` で確認してください。"
             removed = projects.pop(hit_cid)
             self.save_projects(projects)
-            return f"Removed `{removed.get('name')}` (channel and `{removed.get('cwd')}` kept)."
+            try:
+                dom = unregister_project(hit_cid)
+                own_line = f"\n-# ownership: `{dom}` から解除" if dom else ""
+            except Exception as exc:
+                log(f"ownership sync (rm) failed: {exc}")
+                own_line = "\n-# ownership 同期に失敗しました（`!owner` で確認）"
+            return f"Removed `{removed.get('name')}` (channel and `{removed.get('cwd')}` kept).{own_line}"
 
         return "使い方: `!p list` / `!p add <名前> [パス | git URL]` / `!p rm <名前>`"
 
-    def _git_and_bot_summary(self) -> tuple[str, str, str]:
-        """Return (git HEAD, dirty summary, managed service state) for the main workspace."""
-        cwd = self.workspace_root
-        _, head = _run_short(["git", "log", "-1", "--oneline"], cwd=cwd)
-        _, dirty = _run_short(["git", "status", "--short"], cwd=cwd)
-        if "not a git repository" in head:
+    def _git_and_service_summary(self, room: Room) -> tuple[str, str, str, str]:
+        """(git head, dirty text, default service name, its state) for `!status`."""
+        _, head = _run_short(["git", "-C", str(room.cwd), "log", "-1", "--oneline"])
+        _, dirty = _run_short(["git", "-C", str(room.cwd), "status", "--short"])
+        if "not a git repository" in (head or ""):
             head, dirty = "", ""
         dirty_text = f"未コミット {len(dirty.splitlines())} 件" if dirty else "clean"
-        bot_state = "N/A"
-        if self.service_name:
+        svc = self.cfg.instance.default_service
+        state = ""
+        if svc:
             if os.name == "nt":
-                _, bot_state = _run_short(
-                    [
-                        "powershell",
-                        "-NoProfile",
-                        "-Command",
-                        f"(Get-ScheduledTask -TaskName '{self.service_name}' -ErrorAction SilentlyContinue).State",
-                    ]
-                )
-                bot_state = bot_state or "未登録"
+                state = "N/A"
             else:
-                _, bot_state = _run_short(["systemctl", "is-active", self.service_name])
-                bot_state = bot_state or "unknown"
-        return head or "unknown", dirty_text, bot_state
+                state = service_states(((svc, svc),)).get(svc, "unknown")
+        return head or "-", dirty_text, svc, state
+
+    def _active_threads(self) -> list[dict[str, Any]]:
+        parent_ids = {r.cid for r in self._base_channels()}
+        try:
+            return self.discord.get_active_threads(self.guild_id, parent_ids)
+        except Exception:
+            return []
+
+    def build_status_boards(self, *, allow_network: bool = True, threads: list[dict[str, Any]] | None = None) -> tuple[str, str]:
+        """Render Board 1 (<INSTANCE> STATUS) and Board 2 (AI QUOTA & LINEAR PACE)."""
+        st = self.load_state()
+        mode = st.get("last_mode") or read_json(STATE_DIR / "neon-mode.json", {}).get("mode") or "normal"
+        mode_label = MODE_LABEL.get(mode, mode)
+        _, busy = self.current_status()
+        if allow_network:
+            get_usage_data(self.agy_exe, max_age_sec=900.0)  # refresh Neon cache when stale
+        cfg = load_config()
+        spec = status_services(cfg)
+        board1 = build_system_board(
+            host=host_info(),
+            model=st.get("model") or self.default_model,
+            mode_label=mode_label,
+            busy=busy,
+            services=service_states(spec),
+            jobs=list_jobs(limit=200),
+            requests=list_requests(),
+            locks=list_locks(),
+            threads=self._active_threads() if threads is None else threads,
+            loops=self._safe(lambda: self.loops.list_loops(), []),
+            approvals=self._safe(lambda: list_approvals(active_only=True), []),
+            audit=self._safe(lambda: summarize_audit(24), None),
+            service_spec=spec,
+            title=cfg.instance.name,
+        )
+        board2 = build_quota_board(allow_network=allow_network, thresholds=self.th, neon_mode=mode_label)
+        return board1, board2
+
+    @staticmethod
+    def _safe(fn, default):
+        try:
+            return fn()
+        except Exception as exc:
+            log(f"dashboard section failed: {exc!r}")
+            return default
 
     def refresh_dashboard(self, force: bool = False) -> None:
         now = time.time()
@@ -585,31 +823,20 @@ class DevBridge:
         self.last_dash_update = now
         if not self.layout:
             return
-        st = self.load_state()
-        head, dirty_text, bot_state = self._git_and_bot_summary()
-        parent_ids = {r.cid for r in self._base_channels()}
+        # Serialize: room threads refresh concurrently and must not double-post a missing board
+        if not self.dash_lock.acquire(timeout=1.0 if not force else 30.0):
+            return
         try:
-            threads = self.discord.get_active_threads(self.guild_id, parent_ids)
-        except Exception:
-            threads = []
-        _, busy = self.current_status()
-        usage_block = self._mode_line() + "\n" + format_usage_bars(get_usage_data(self.agy_exe, max_age_sec=900.0))
-        update_dashboard(
-            self.discord,
-            self.layout,
-            host=socket.gethostname(),
-            model=st.get("model") or self.default_model,
-            git_head=head,
-            git_dirty=dirty_text,
-            bot_state=bot_state,
-            active_branches=[{"id": str(t["id"]), "name": t.get("name", "")} for t in threads],
-            busy_summary=busy,
-            usage_block=usage_block,
-        )
+            board1, board2 = self.build_status_boards()
+            self.layout = update_status_boards(self.discord, self.layout, board1, board2)
+        except Exception as exc:
+            log(f"Dashboard update failed: {exc!r}")
+        finally:
+            self.dash_lock.release()
 
     # ------------------------------------------------------------ quota guard
 
-    def _agent_mode(self, model: str) -> tuple[str, str, str]:
+    def _neon_mode(self, model: str) -> tuple[str, str, str]:
         """Return (mode, quota group, detail) for the model's agy quota group."""
         group = quota_group_for_model(model)
         st = self.load_state()
@@ -632,7 +859,7 @@ class DevBridge:
         if prev == mode:
             return
         self.update_state(lambda s: s.__setitem__("last_mode", mode))
-        msg = f"-# agy モード: {MODE_LABEL.get(prev, prev)} → **{MODE_LABEL.get(mode, mode)}**（{detail}）"
+        msg = f"-# Neon モード: {MODE_LABEL.get(prev, prev)} → **{MODE_LABEL.get(mode, mode)}**（{detail}）"
         log(f"mode change {prev} -> {mode} ({detail})")
         try:
             self.discord.send_message(room.cid, msg)
@@ -644,7 +871,7 @@ class DevBridge:
         st = self.load_state()
         mode = st.get("last_mode") or "normal"
         return (
-            f"-# agy モード: {MODE_LABEL.get(mode, mode)}"
+            f"-# Neon モード: {MODE_LABEL.get(mode, mode)}"
             f"（省エネ: 5h<{self.th.eco_5h:g}% / 1w<{self.th.eco_1w:g}%）"
         )
 
@@ -667,7 +894,7 @@ class DevBridge:
                 lines.append("■ このチャンネルの直近の会話（古い順）:\n" + "\n".join(snippet[-10:]))
         except Exception as exc:
             log(f"handoff snapshot failed: {exc}")
-        _, git_recent = _run_short(["git", "log", "-3", "--oneline"], cwd=room.cwd)
+        _, git_recent = _run_short(["git", "-C", str(room.cwd), "log", "-3", "--oneline"])
         if git_recent and "not a git repository" not in git_recent:
             lines.append(f"■ 直近の Git コミット（{room.cwd}）:\n{git_recent}")
         lines.append("必要な詳細はファイルや `git log` を読んで確認すること。")
@@ -685,9 +912,7 @@ class DevBridge:
             self._agy_models = models
         return models
 
-    def _build_parent_snapshot(
-        self, parent_cid: str, starter_msg_id: str | None = None, cwd: Path | None = None
-    ) -> str:
+    def _build_parent_snapshot(self, parent_cid: str, starter_msg_id: str | None = None, cwd: Path | None = None) -> str:
         """Capture recent parent messages so a newly branched thread inherits clean context."""
         lines: list[str] = ["[親チャンネルからのブランチ引き継ぎコンテキスト]"]
         if starter_msg_id:
@@ -708,7 +933,7 @@ class DevBridge:
                 lines.append("■ 直近の親チャンネル会話:\n" + "\n".join(snippet_lines))
         except Exception:
             pass
-        _, git_recent = _run_short(["git", "log", "-3", "--oneline"], cwd=cwd or self.workspace_root)
+        _, git_recent = _run_short(["git", "-C", str(cwd or self.cfg.instance.default_workspace), "log", "-3", "--oneline"])
         if git_recent and "not a git repository" not in git_recent:
             lines.append(f"■ 直近の Git コミット:\n{git_recent}")
         return "\n".join(lines)
@@ -746,6 +971,7 @@ class DevBridge:
                 cwd=room.cwd,
                 kind=room.kind,
                 project_name=room.project_name,
+                domain=room.domain,
             )
             synthetic = [{"id": f"branch-{int(time.time())}", "content": initial_prompt, "attachments": []}]
             with self.active_lock:
@@ -769,7 +995,7 @@ class DevBridge:
             merge_prompt += f"\n補足メモ: {extra_note}"
 
         self.discord.send_message(room.cid, "-# Merging summary to parent...")
-        mode, _, _ = self._agent_mode(model)
+        mode, _, _ = self._neon_mode(model)
         if mode == "normal" and conv_id and (st.get("engine") or {}).get(room.cid) != "claude":
             res = run_agy(
                 prompt=merge_prompt,
@@ -778,7 +1004,7 @@ class DevBridge:
                 cwd=room.cwd,
                 timeout_min=10,
                 agy_exe=self.agy_exe,
-                extra_env={"DEVBRIDGE_CHANNEL_ID": room.cid, "DEVBRIDGE_CHANNEL_NAME": room.name},
+                extra_env=room_env(room),
             )
             summary = (res.text or extra_note or "完了").strip()
         else:
@@ -813,13 +1039,43 @@ class DevBridge:
         self.refresh_dashboard(force=True)
         return ""
 
-    def _handle_builtin(self, room: Room, text: str) -> str | None:
+    def _handle_builtin(self, room: Room, text: str, msg: dict[str, Any] | None = None) -> str | None:
+        """Built-in `!` commands. `msg` is the originating Discord message: commands that
+        change state (approval gate, loops, deploy, restart, stop) are re-checked against
+        the owner id here, independently of the poll-time filter."""
         stripped = text.strip()
         if not stripped.startswith("!"):
             return None
         parts = stripped.split()
         cmd = parts[0].lower()
         args = parts[1:]
+
+        if cmd in OWNER_ONLY_COMMANDS and not self._is_owner(msg):
+            log(f"denied non-owner command {cmd} in {room.name}")
+            safe_log_event("command", channel_id=room.cid, actor=str(((msg or {}).get("author") or {}).get("id") or "?"),
+                           action=cmd, decision="deny", reason="not owner")
+            return f"`{cmd}` はオーナー専用コマンドです。"
+
+        if cmd in ("!loop", "!loops"):
+            return self._cmd_loop(room, stripped if cmd == "!loop" else "!loop status")
+
+        if cmd == "!approve":
+            return self._cmd_approve(args, msg)
+
+        if cmd == "!deny":
+            return self._cmd_deny(args, msg)
+
+        if cmd == "!revoke":
+            return self._cmd_revoke(args, msg)
+
+        if cmd == "!approvals":
+            return format_approvals_summary()
+
+        if cmd == "!audit":
+            hours = parse_hours(args[0]) if args else 24.0
+            if hours is None:
+                return "使い方: `!audit [24h|7d|48]`（1〜720 時間）"
+            return format_audit_summary(since_hours=hours)
 
         if cmd in ("!project", "!p"):
             return self._cmd_project(args)
@@ -855,18 +1111,17 @@ class DevBridge:
             return ""
 
         if cmd == "!help":
-            return (
-                "**Commands**\n\n"
-                "`!p list` / `!p add <name> [path|git]` / `!p rm <name>` — ワークスペース管理\n"
-                "`!b <name> [prompt]` — スレッド分岐（並列実行）\n"
-                "`!branches` — 開いているスレッド一覧\n"
-                "`!merge [note]` / `!archive` — 親チャンネルへ要約合流・アーカイブ\n"
-                "`!jobs [all]` — バックグラウンドジョブ一覧\n"
-                "`!peek [room]` — 処理中セッションの詳細確認\n"
-                "`!abort <room | job_id>` — 処理中セッション / 裏ジョブの停止\n\n"
-                "`!status` · `!usage` · `!mode` · `!model [name]` · `!reset`\n"
-                "`!deploy` · `!logs [bridge|<name>] [n]` · `!restart` · `!stop`"
-            )
+            return HELP_TEXT
+
+        if cmd == "!req":
+            show_all = bool(args and args[0].lower() == "all")
+            return format_requests_summary(include_closed=show_all)
+
+        if cmd in ("!owner", "!owners", "!ownership"):
+            return format_ownership_summary()
+
+        if cmd in ("!locks", "!lock"):
+            return format_locks_summary()
 
         if cmd == "!jobs":
             show_all = bool(args and args[0].lower() == "all")
@@ -907,7 +1162,7 @@ class DevBridge:
 
         if cmd == "!abort":
             if not args:
-                return "使い方: `!abort <チャンネル名 | job_id>`（例: `!abort alpha-main` / `!abort bg-183901-a1b2`）"
+                return "使い方: `!abort <チャンネル名 | job_id>`（例: `!abort main` / `!abort bg-183901-a1b2`）"
             target = args[0].strip()
             if target.startswith("bg-"):
                 _, msg = kill_job(target)
@@ -936,18 +1191,17 @@ class DevBridge:
 
         if cmd == "!status":
             st = self.load_state()
-            head, dirty_text, bot_state = self._git_and_bot_summary()
+            head, dirty_text, svc, svc_state = self._git_and_service_summary(room)
             uptime_min = int((time.time() - self.started_at) // 60)
             conv = st["conversations"].get(room.cid) or "（新規）"
             usage_block = self._mode_line() + "\n" + format_usage_bars(get_usage_data(self.agy_exe, max_age_sec=900.0))
             self.refresh_dashboard(force=True)
-            extra = ""
-            if room.kind == "default":
-                svc = f"{self.service_name} `{bot_state}`  ·  " if self.service_name else ""
-                extra = f"\n{svc}`{head}` ({dirty_text})"
+            extra = f"\n`{head}` ({dirty_text})" if room.kind == "project" else ""
+            if svc and room.kind == "project":
+                extra += f"  ·  {svc} `{svc_state}`"
             return (
                 f"**{socket.gethostname()}**  ·  up {uptime_min}m  ·  `{st.get('model')}`\n"
-                f"Room `{room.name}`  ·  `{room.cwd}`  ·  session `{conv}`"
+                f"Room `{room.name}`  ·  domain `{room_domain(room) or '-'}`  ·  `{room.cwd}`  ·  session `{conv}`"
                 f"{extra}\n\n"
                 f"{usage_block}"
             )
@@ -967,16 +1221,20 @@ class DevBridge:
         if cmd == "!mode":
             st = self.load_state()
             model = st.get("model") or self.default_model
-            mode, group, detail = self._agent_mode(model)
+            mode, group, detail = self._neon_mode(model)
             denied = 0
             hook_log = STATE_DIR / "agy-hook.log"
             if hook_log.exists():
                 today = datetime.now().strftime("%Y-%m-%d")
-                denied = sum(1 for ln in hook_log.read_text(encoding="utf-8", errors="replace").splitlines() if today in ln)
+                denied = sum(
+                    1
+                    for ln in hook_log.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if today in ln and '"decision": "warn"' not in ln
+                )
             return (
-                f"**agy モード: {MODE_LABEL.get(mode, mode)}**（`{model}` / {group}: {detail}）\n"
+                f"**Neon モード: {MODE_LABEL.get(mode, mode)}**（`{model}` / {group}: {detail}）\n"
                 f"- 省エネ（応答のみ）: 5h < {self.th.eco_5h:g}% または 1w < {self.th.eco_1w:g}%\n"
-                f"- フォールバック（Claude CLI: {' → '.join(b[1] for b in CLAUDE_BACKENDS)}）: 残り ≤ {self.th.exhausted:g}% または 429\n"
+                f"- フォールバック（Claude CLI: Max→Pro）: 残り ≤ {self.th.exhausted:g}% または 429\n"
                 f"- 会話の自動切り替え: 1回の読込 ≥ {self.th.rotate_tokens // 1000}k tokens / {self.th.rotate_turns} 往復 / モデル系統変更\n"
                 f"- サブエージェント: 常に禁止（今日のフック拒否 {denied} 件）"
             )
@@ -988,39 +1246,44 @@ class DevBridge:
             new_model = args[0].strip()
             known = self._list_agy_models()
             if known and new_model not in known:
-                sample = ", ".join(f"`{m}`" for m in known[:8])
-                return f"`{new_model}` というモデルはありません。\n候補: {sample}\n一覧はブリッジ稼働マシンで `agy models`。"
+                neon = ", ".join(f"`{m}`" for m in known if m.startswith("gemini-4-neon"))
+                return f"`{new_model}` というモデルはありません。\nNeon: {neon}\n一覧はホストで `agy models`。"
             self.update_state(lambda s: s.__setitem__("model", new_model))
             self.refresh_dashboard(force=True)
             note = ""
             if model_family(new_model) != "gemini":
                 note = (
                     "\n-# 注意: agy 内の Claude/GPT は third-party 枠で小さく、すぐ尽きます。"
-                    "Gemini 系の枠切れ時は自動で Claude CLI に切り替わるので、通常は既定モデルのままで大丈夫です。"
+                    "Neon の枠切れ時は自動で Claude CLI（Max/Pro）に切り替わるので、通常は Neon のままで大丈夫です。"
                 )
             return f"Model → `{new_model}`{note}"
 
         if cmd == "!deploy":
-            if not self.deploy_cmd:
-                return "`DEVBRIDGE_DEPLOY_CMD` が未設定のため `!deploy` は無効です（`.env` で設定してください）。"
-            try:
-                deploy_argv = shlex.split(self.deploy_cmd, posix=os.name != "nt")
-            except ValueError as exc:
-                return f"`DEVBRIDGE_DEPLOY_CMD` の解析に失敗しました: `{exc}`"
-            rc, out = _run_short(deploy_argv, timeout=self.deploy_timeout, cwd=self.workspace_root)
+            script = deploy_script(room)
+            if script is None:
+                return (
+                    "デプロイスクリプトが見つかりません。`DEVBRIDGE_DEPLOY_SCRIPT` を設定するか、"
+                    "作業ディレクトリに `scripts/deploy.sh` を置いてください。"
+                )
+            if script.suffix == ".ps1":
+                argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+            else:
+                argv = ["bash", str(script)]
+            rc, out = _run_short(argv, timeout=180)
             status_txt = "OK" if rc == 0 else f"FAILED (exit={rc})"
-            msg = f"**Deploy {status_txt}**\n```\n{out[-1500:]}\n```"
-            post_deploy_log(self.discord, self.layout, msg)
+            msg_txt = f"**Deploy {status_txt}**\n```\n{out[-1500:]}\n```"
+            safe_log_event("deploy", channel_id=room.cid, domain=room_domain(room), actor="owner",
+                           action="deploy", target=str(script), decision="ok" if rc == 0 else "fail")
+            post_deploy_log(self.discord, self.layout, msg_txt)
             self.refresh_dashboard(force=True)
-            return msg
+            return msg_txt
 
         if cmd == "!logs":
             target = args[0].lower() if args else "bridge"
             n = 30
             if len(args) >= 2 and args[1].isdigit():
                 n = min(int(args[1]), 100)
-            safe_target = re.sub(r"[^a-z0-9_-]+", "", target) or "bridge"
-            path = LOG_FILE if safe_target == "bridge" else (STATE_DIR / f"{safe_target}.log")
+            path = LOG_FILE if target == "bridge" else (STATE_DIR / "bot.log")
             if not path.exists():
                 return f"ログファイルがまだありません: `{path.name}`"
             lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-n:]
@@ -1039,9 +1302,183 @@ class DevBridge:
             ensure_state_dir()
             STOP_FILE.write_text(f"stopped via Discord at {datetime.now().isoformat()}\n", encoding="utf-8")
             self.stop_requested.set()
-            return f"⏹ `{STOP_FILE}` を作成して停止します。再開するにはこのファイルを削除してください。"
+            return "⏹ `.state/bridge.stop` を作成して停止します。再開するには `.state/bridge.stop` を削除してください。"
 
         return None
+
+    # ------------------------------------------------------------ loops
+
+    def _loop_opts(self, room: Room) -> dict[str, Any]:
+        """Loop defaults from harness.toml `[loop]` / `[verification]` for `!loop new`."""
+        cfg = load_config()
+        dom = room_domain(room) or ""
+        opts: dict[str, Any] = {
+            "domain": dom,
+            "default_max_retries": max(0, int(cfg.loop.max_retries)),
+            "max_consecutive_failures": max(1, int(cfg.loop.circuit_breaker_failures)),
+            "stall_timeout_sec": float(cfg.loop.stall_timeout_sec) if cfg.loop.stall_timeout_sec else None,
+            "isolate_worktree": bool(cfg.loop.auto_worktree),
+        }
+        vcmd = verification_command(cfg, dom, room.project_name)
+        if vcmd:
+            opts["verify_cmd"] = vcmd
+        return opts
+
+    def _cmd_loop(self, room: Room, text: str) -> str:
+        parsed = parse_loop_command(text)
+        max_c = max(1, int(self.cfg.loop.max_concurrency))
+        if parsed and not parsed.error:
+            n = parsed.args.get("target") if parsed.action == "new" else parsed.args.get("n") if parsed.action == "target" else None
+            if n is not None and n > max_c:
+                return f"並列数は最大 {max_c} です（harness.toml `[loop].max_concurrency`）。"
+        reply = handle_loop_command(
+            text, channel_id=room.cid, cwd=str(room.cwd), engine=self.loops, **self._loop_opts(room)
+        )
+        if parsed and parsed.action not in ("help", "status") and not parsed.error:
+            safe_log_event("loop", channel_id=room.cid, domain=room_domain(room), actor="owner",
+                           action=parsed.action, target=parsed.loop_id or "", decision="ok",
+                           meta={"to": parsed.action})
+            self.last_loop_tick = 0.0  # reconcile promptly on the next poll
+            self.wake_event.set()
+        return reply or LOOP_FALLBACK_HELP
+
+    def run_loop_tick(self) -> list[Any]:
+        """One reconcile + dispatch pass over every loop (blocking; runs on `loop_pool`)."""
+        if not self.loop_tick_lock.acquire(blocking=False):
+            return []
+        try:
+            plans = self.loops.tick()
+            if any(p.events for p in plans):
+                self.wake_event.set()  # outbox may have new entries -> deliver promptly
+            return plans
+        except Exception as exc:
+            log(f"loop tick failed: {exc!r}")
+            return []
+        finally:
+            self.last_loop_tick = time.time()
+            self.loop_tick_lock.release()
+
+    def schedule_loop_tick(self, *, force: bool = False) -> bool:
+        """Non-blocking: queue a loop tick on the dedicated worker when due and none is running."""
+        if not force and time.time() - self.last_loop_tick < self.loop_tick_interval:
+            return False
+        if self.loop_tick_lock.locked():
+            return False
+        self.last_loop_tick = time.time()
+        try:
+            self.loop_pool.submit(self.run_loop_tick)
+        except RuntimeError:  # pool shut down
+            return False
+        return True
+
+    # ------------------------------------------------------------ approval gate
+
+    def _notifier(self):
+        def _send(channel_id: str, text: str) -> None:
+            self.discord.send_message(channel_id, text)
+
+        return _send
+
+    @staticmethod
+    def _actor(msg: dict[str, Any] | None) -> str:
+        author = (msg or {}).get("author") or {}
+        return f"discord:{author.get('id') or 'owner'}"
+
+    def _cmd_approve(self, args: list[str], msg: dict[str, Any] | None) -> str:
+        usage = "使い方: `!approve <REQ-ID> [ttl=30m] [uses=1]`"
+        if not args:
+            return usage
+        req_id = args[0].strip().upper()
+        if not re.fullmatch(r"REQ-\d{1,6}", req_id):
+            return f"依頼 ID の形式が不正です: `{args[0]}`\n{usage}"
+        ttl: int = APPROVAL_DEFAULT_TTL
+        uses: int | None = None
+        for raw in args[1:]:
+            key, sep, val = raw.partition("=")
+            key = key.lower() if sep else ("ttl" if raw[:1].isdigit() and not raw.isdigit() else "")
+            val = val if sep else raw
+            if key == "ttl":
+                parsed = parse_duration(val)
+                if parsed is None or not (APPROVAL_MIN_TTL <= parsed <= APPROVAL_MAX_TTL):
+                    return (f"ttl が不正です: `{val}`（{APPROVAL_MIN_TTL}s〜{APPROVAL_MAX_TTL // 3600}h、"
+                            "例: `ttl=30m`）")
+                ttl = parsed
+            elif key == "uses":
+                if not val.isdigit() or not (1 <= int(val) <= 1000):
+                    return f"uses が不正です: `{val}`（1〜1000）"
+                uses = int(val)
+            else:
+                return f"不明な引数: `{raw}`\n{usage}"
+        try:
+            req, grant = approve_request(req_id, ttl, max_uses=uses, granted_by=self._actor(msg),
+                                         notifier=self._notifier())
+        except KeyError:
+            return f"`{req_id}` は存在しません。`!req` で確認してください。"
+        except (ApprovalError, RuntimeError, ValueError) as exc:
+            return f"承認できません: {exc}"
+        self.refresh_dashboard(force=True)
+        mins = max(1, int(grant.expires_at - grant.created_at) // 60)
+        uses_txt = f" · {grant.max_uses}回" if grant.max_uses is not None else ""
+        return (
+            f"**承認** `{req['id']}` → `{grant.grant_id}`\n"
+            f"- `{grant.domain}` · {', '.join(grant.scope_actions)} · {mins}分{uses_txt}\n"
+            f"-# 取消: `!revoke {grant.grant_id}`"
+        )
+
+    def _cmd_deny(self, args: list[str], msg: dict[str, Any] | None) -> str:
+        if not args:
+            return "使い方: `!deny <REQ-ID> [理由]`"
+        req_id = args[0].strip().upper()
+        if not re.fullmatch(r"REQ-\d{1,6}", req_id):
+            return f"依頼 ID の形式が不正です: `{args[0]}`"
+        reason = " ".join(args[1:]).strip() or "却下"
+        try:
+            closed = deny_request(req_id, reason, denied_by=self._actor(msg), notifier=self._notifier())
+        except KeyError:
+            return f"`{req_id}` は存在しません。`!req` で確認してください。"
+        except (RuntimeError, ValueError) as exc:
+            return f"却下できません: {exc}"
+        self.refresh_dashboard(force=True)
+        return f"**却下** `{closed['id']}`（{reason[:80]}）"
+
+    def _cmd_revoke(self, args: list[str], msg: dict[str, Any] | None) -> str:
+        if not args:
+            return "使い方: `!revoke <AP-ID> [理由]`"
+        gid = args[0].strip().upper()
+        if not re.fullmatch(r"AP-\d{1,6}", gid):
+            return f"承認 ID の形式が不正です: `{args[0]}`（例: `AP-001`）"
+        reason = " ".join(args[1:]).strip() or "revoked via Discord"
+        current = next((g for g in list_approvals(active_only=False) if g.grant_id == gid), None)
+        if current is None:
+            return f"`{gid}` は存在しません。`!approvals` で確認してください。"
+        if current.status != "active":
+            return f"`{gid}` は既に `{current.status}` です。"
+        grant = revoke_approval(gid, reason=reason, revoked_by=self._actor(msg))
+        if grant is None:
+            return f"`{gid}` は存在しません。`!approvals` で確認してください。"
+        self.refresh_dashboard(force=True)
+        return f"**取消** `{gid}`（`{grant.domain}`）"
+
+    def _pending_req_context(self, room: Room, *, fresh_session: bool) -> str:
+        """Inject pending ops-req for this room's domain: full list when new, 1 line otherwise."""
+        dom = room_domain(room)
+        if not dom:
+            return ""
+        try:
+            pending = list_requests(to=dom)
+        except Exception as exc:
+            log(f"ops-req read failed: {exc}")
+            return ""
+        ids = sorted(r["id"] for r in pending)
+        seen = set(((self.load_state().get("req_seen") or {}).get(room.cid)) or [])
+        if not ids:
+            if seen:
+                self.update_state(lambda s, _c=room.cid: s.setdefault("req_seen", {}).pop(_c, None))
+            return ""
+        if fresh_session or not set(ids) <= seen:
+            self.update_state(lambda s, _c=room.cid, _i=ids: s.setdefault("req_seen", {}).__setitem__(_c, _i))
+            return format_pending_for_prompt(dom)
+        return f"[ops-req] `{dom}` 宛の未処理通達 {len(ids)} 件（{', '.join(ids[:5])}）。詳細は `ops-req list --to {dom}`。"
 
     def _format_user_messages(self, room: Room, msgs: list[dict[str, Any]]) -> str:
         blocks = []
@@ -1066,12 +1503,15 @@ class DevBridge:
         room: Room,
         msgs: list[dict[str, Any]],
         bg_finished: list[dict[str, Any]] | None = None,
+        outbox: list[dict[str, Any]] | None = None,
     ) -> None:
         cid = room.cid
-        is_bg_notify = bool(bg_finished and not msgs)
+        bg_finished = list(bg_finished or [])
+        outbox = list(outbox or [])
+        is_bg_notify = bool((bg_finished or outbox) and not msgs)
         try:
             if not is_bg_notify and len(msgs) == 1:
-                builtin_reply = self._handle_builtin(room, msgs[0].get("content") or "")
+                builtin_reply = self._handle_builtin(room, msgs[0].get("content") or "", msgs[0])
                 if builtin_reply is not None:
                     if builtin_reply:
                         self.discord.send_message(cid, builtin_reply)
@@ -1087,13 +1527,13 @@ class DevBridge:
             last_engine = (st.get("engine") or {}).get(cid) or "agy"
             msg_ids = {str(m.get("id")) for m in msgs}
 
-            mode, group, detail = self._agent_mode(base_model)
+            mode, group, detail = self._neon_mode(base_model)
             model = downgrade_model(base_model) if mode == "eco" else base_model
             write_mode_file(mode, group, model)
             self._announce_mode(room, mode, detail)
 
             user_block = (
-                format_bg_completion_prompt(bg_finished or [])
+                self._notification_block(room, bg_finished, outbox)
                 if is_bg_notify
                 else self._format_user_messages(room, msgs)
             )
@@ -1104,9 +1544,14 @@ class DevBridge:
                     + "\n".join(f"- {m}" for m in pending_merges)
                 )
                 self.update_state(lambda s, _c=cid: s.get("pending_merges", {}).pop(_c, None))
-            bg_ctx = consume_bg_context(cid)
+            # A notification run already carries its (leased, not yet acked) jobs in user_block;
+            # consuming them here as well would mark them notified before delivery succeeded.
+            bg_ctx = "" if is_bg_notify else consume_bg_context(cid)
             if bg_ctx:
                 ctx_sections.append(bg_ctx)
+            req_ctx = self._pending_req_context(room, fresh_session=not conv_id)
+            if req_ctx:
+                ctx_sections.append(req_ctx)
 
             # Rotate oversized / cross-family conversations: replaying a huge history every turn
             # is what drains the 5h quota (and switching model families invalidates the cache).
@@ -1166,21 +1611,18 @@ class DevBridge:
                     stop_typing.wait(8.0)
 
             def _fallback() -> tuple[str | None, str | None, str]:
-                """Answer via Claude Code CLI backends (in order). Returns (text, error, backend label)."""
+                """Answer via Claude Code CLI (Max -> Pro). Returns (text, error, backend label)."""
                 st_f = self.load_state()
                 session = (st_f.get("claude_sessions") or {}).get(cid) if last_engine == "claude" else None
 
                 def _fresh() -> str:
-                    head = [
-                        build_fallback_preamble(room, self.prompt_cfg),
-                        self._build_handoff(room, "agy の枠切れ", msg_ids),
-                    ]
+                    head = [build_fallback_preamble(room), self._build_handoff(room, "Neon の枠切れ", msg_ids)]
                     return "\n\n".join(head + ctx_sections) + "\n---\n\n" + user_block
 
                 resume_prompt = (("\n\n".join(ctx_sections) + "\n---\n\n") if ctx_sections else "") + user_block
 
                 def _on_backend(label: str) -> None:
-                    prog.now = f"{label} で応答中（agy 枠切れのため代行）"
+                    prog.now = f"{label} で応答中（Neon 枠切れのため代行）"
 
                 fres, cooldowns = run_claude_fallback(
                     resume_prompt,
@@ -1204,7 +1646,7 @@ class DevBridge:
 
                 self.update_state(_save)
                 if fres.text:
-                    return f"-# via {fres.label}（agy 枠切れのため代行）\n{fres.text}", None, fres.label
+                    return f"-# via {fres.label}（Neon 枠切れのため代行）\n{fres.text}", None, fres.label
                 return None, f"フォールバックも失敗しました: {fres.error}", fres.label
 
             t_prog = threading.Thread(target=_progress_worker, daemon=True)
@@ -1221,14 +1663,12 @@ class DevBridge:
                 else:
                     sections: list[str] = []
                     if not conv_id:
-                        sections.append(build_system_preamble(room, self.prompt_cfg))
+                        sections.append(build_system_preamble(room))
                         if rotate or last_engine == "claude":
                             sections.append(self._build_handoff(room, rotate or "Claude 代行からの復帰", msg_ids))
                         elif room.is_thread and room.parent_id:
                             # Native thread ID in Discord equals starter message ID in parent channel
-                            sections.append(
-                                self._build_parent_snapshot(room.parent_id, starter_msg_id=room.cid, cwd=room.cwd)
-                            )
+                            sections.append(self._build_parent_snapshot(room.parent_id, starter_msg_id=room.cid, cwd=room.cwd))
                     elif last_engine == "claude":
                         sections.append(self._build_handoff(room, "Claude 代行からの復帰", msg_ids))
                     sections.extend(ctx_sections)
@@ -1244,10 +1684,7 @@ class DevBridge:
                         timeout_min=self.timeout_min,
                         agy_exe=self.agy_exe,
                         progress=prog,
-                        extra_env={
-                            "DEVBRIDGE_CHANNEL_ID": cid,
-                            "DEVBRIDGE_CHANNEL_NAME": room.name,
-                        },
+                        extra_env=room_env(room),
                         on_intermediate=_on_intermediate,
                         proc_holder=proc_holder,
                     )
@@ -1291,9 +1728,8 @@ class DevBridge:
                 cleaned, files = extract_attachments(text_out, base_dir=room.cwd)
                 cleaned = sanitize_discord_markdown(cleaned)
                 self.discord.send_message(cid, cleaned or "（ファイルを添付しました）", files=files)
-            elif is_bg_notify and bg_finished:
-                fallback_msg = "\n".join(format_plain_completion(j) for j in bg_finished)
-                self.discord.send_message(cid, fallback_msg)
+            if is_bg_notify:
+                self._complete_delivery(cid, bg_finished, outbox, agent_ok=bool(text_out))
             if err_out and not is_bg_notify:
                 self.discord.send_message(cid, f"Error: {err_out}")
 
@@ -1317,19 +1753,221 @@ class DevBridge:
         except Exception as exc:
             log(f"Error processing {room.name}: {exc!r}")
             try:
-                if is_bg_notify and bg_finished:
-                    fallback_msg = "\n".join(format_plain_completion(j) for j in bg_finished)
-                    self.discord.send_message(cid, fallback_msg)
+                if is_bg_notify:
+                    # Nothing is acked unless this plain fallback actually reaches Discord;
+                    # otherwise the batch stays pending and is re-delivered on a later poll.
+                    self._complete_delivery(cid, bg_finished, outbox, agent_ok=False)
                 else:
                     self.discord.send_message(cid, f"Error: `{exc}`")
-            except Exception:
-                pass
+            except Exception as exc2:
+                log(f"notification fallback failed for {room.name}: {exc2!r} (kept pending)")
         finally:
             with self.active_lock:
                 self.active_rooms.pop(cid, None)
             self.refresh_dashboard(force=True)
 
+    # ------------------------------------------------------------ notification delivery
+    #
+    # Completed bg jobs (claim_unnotified_batch leases) and loop outbox actions (claim_outbox)
+    # are first persisted to `bridge.json` -> pending_delivery[cid] and only removed after they
+    # reached the channel agent (or, failing that, a plain Discord message). A crash / exit 42
+    # between claim and delivery therefore re-delivers on the next poll of the new process.
+
+    def _pending(self, cid: str) -> dict[str, Any]:
+        p = (self.load_state().get("pending_delivery") or {}).get(cid) or {}
+        return {"jobs": list(p.get("jobs") or []), "outbox": list(p.get("outbox") or []),
+                "attempts": int(p.get("attempts") or 0)}
+
+    def _add_pending(self, cid: str, jobs: list[dict[str, Any]], outbox: list[dict[str, Any]]) -> None:
+        def _add(s: dict[str, Any]) -> None:
+            p = s["pending_delivery"].setdefault(cid, {"jobs": [], "outbox": [], "attempts": 0})
+            for j in jobs:
+                if j.get("id") and j["id"] not in p["jobs"]:
+                    p["jobs"].append(j["id"])
+            known = {m.get("id") for m in p["outbox"]}
+            for m in outbox:
+                if m.get("id") not in known:
+                    p["outbox"].append(m)
+
+        self.update_state(_add)
+
+    def _clear_pending(self, cid: str, job_ids: list[str] | set[str], outbox_ids: list[str] | set[str],
+                       *, reset_attempts: bool = True) -> None:
+        jset, oset = set(job_ids), set(outbox_ids)
+
+        def _clr(s: dict[str, Any]) -> None:
+            p = s["pending_delivery"].get(cid)
+            if not p:
+                return
+            p["jobs"] = [i for i in p.get("jobs") or [] if i not in jset]
+            p["outbox"] = [m for m in p.get("outbox") or [] if m.get("id") not in oset]
+            if reset_attempts:
+                p["attempts"] = 0
+            if not p["jobs"] and not p["outbox"]:
+                s["pending_delivery"].pop(cid, None)
+
+        self.update_state(_clr)
+
+    def _bump_attempts(self, cid: str) -> int:
+        out = [0]
+
+        def _bump(s: dict[str, Any]) -> None:
+            p = s["pending_delivery"].get(cid)
+            if p is not None:
+                p["attempts"] = int(p.get("attempts") or 0) + 1
+                out[0] = p["attempts"]
+
+        self.update_state(_bump)
+        return out[0]
+
+    def _collect_notifications(self, room: Room) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Claim new completions / outbox actions for an idle room and return everything pending."""
+        cid = room.cid
+        try:
+            batch = claim_unnotified_batch(cid).get(cid, [])
+        except Exception as exc:
+            log(f"bg claim failed for {room.name}: {exc!r}")
+            batch = []
+        try:
+            new_out = self.loops.claim_outbox(cid)
+        except Exception as exc:
+            log(f"loop outbox claim failed for {room.name}: {exc!r}")
+            new_out = []
+        if batch or new_out:
+            self._add_pending(cid, batch, new_out)
+        pend = self._pending(cid)
+        jobs: list[dict[str, Any]] = []
+        if pend["jobs"]:
+            try:
+                recs = get_jobs(pend["jobs"], reconcile=False)
+            except Exception as exc:
+                log(f"bg lookup failed for {room.name}: {exc!r}")
+                recs = None
+            if recs is not None:
+                jobs = [recs[i] for i in pend["jobs"] if i in recs and recs[i].get("notified") is False]
+                gone = [i for i in pend["jobs"] if i not in {j["id"] for j in jobs}]
+                if gone:  # delivered another way (e.g. injected into an owner turn) or trimmed
+                    self._clear_pending(cid, gone, [], reset_attempts=False)
+        return jobs, pend["outbox"]
+
+    def _notification_block(self, room: Room, jobs: list[dict[str, Any]], outbox: list[dict[str, Any]]) -> str:
+        parts: list[str] = []
+        if outbox:
+            gate = self._loop_completion_gate(room, outbox)
+            parts.append(
+                format_outbox_prompt(outbox)
+                + "\n-# エージェントからの操作は `ops-loop <サブコマンド>`（`!loop` と同じ構文。例: `ops-loop add <id> <指示>`）。"
+                + (f"\n\n{gate}" if gate else "")
+            )
+        if jobs:
+            parts.append(format_bg_completion_prompt(jobs))
+        return "\n\n".join(parts)
+
+    def _complete_delivery(self, cid: str, jobs: list[dict[str, Any]], outbox: list[dict[str, Any]],
+                           *, agent_ok: bool) -> None:
+        """Ack what reached the channel. Raises if the Discord fallback itself fails (-> kept pending)."""
+        job_ids = [j["id"] for j in jobs if j.get("id")]
+        if jobs and not agent_ok:
+            self.discord.send_message(cid, "\n".join(format_plain_completion(j) for j in jobs))
+        if job_ids:
+            ack_notified(job_ids)
+            self._audit_job_verification(cid, jobs)
+        out_ids = [m.get("id") for m in outbox]
+        if outbox and not agent_ok:
+            attempts = self._bump_attempts(cid)
+            if attempts < MAX_DELIVERY_ATTEMPTS:
+                self._clear_pending(cid, job_ids, [], reset_attempts=False)
+                log(f"loop outbox delivery to {cid} failed (attempt {attempts}/{MAX_DELIVERY_ATTEMPTS}); kept pending")
+                return
+            self.discord.send_message(
+                cid,
+                "-# エージェントへの自動投入に失敗したため、作業ループ通知を直接お知らせします\n"
+                + format_outbox_prompt(outbox),
+            )
+        self._clear_pending(cid, job_ids, out_ids)
+
+    def _audit_job_verification(self, cid: str, jobs: list[dict[str, Any]]) -> None:
+        for j in jobs:
+            vs = j.get("verification_status")
+            if vs not in ("pass", "fail"):
+                continue
+            safe_log_event(
+                "verification", channel_id=cid, actor="bg_jobs", action="verify", target=j.get("cwd"),
+                decision=vs, reason=None if vs == "pass" else str(j.get("end_reason") or "verification failed"),
+                meta={"job_id": j.get("id"), "loop_id": j.get("loop_id"), "task_id": j.get("task_id"),
+                      "verify_cmd": j.get("verify_cmd")},
+            )
+
+    def _loop_completion_gate(self, room: Room, outbox: list[dict[str, Any]]) -> str:
+        """harness.toml `[verification]`: a loop whose backlog finished is only reported as complete
+        after its verification command passes on the loop's workspace. A failure re-opens the loop
+        with a fix task (bounded by `[loop].max_retries`), then trips it for the owner."""
+        notes: list[str] = []
+        cfg = load_config()
+        for m in outbox:
+            if m.get("kind") != "completed" or m.get("gate"):
+                continue
+            try:
+                lp = self.loops.get(str(m.get("loop_id")))
+            except Exception:
+                continue
+            if not lp.verify_cmd:
+                continue
+            res = run_verification(lp.cwd or str(room.cwd), [lp.verify_cmd],
+                                   timeout_sec=float(cfg.verification.default_timeout_sec))
+            audit_verification(res, domain=lp.domain or room_domain(room), channel_id=room.cid,
+                               meta={"loop_id": lp.loop_id, "stage": "loop_completed"})
+            fb = format_verification_feedback(res)
+            try:
+                self.discord.send_message(room.cid, f"-# ループ `{lp.loop_id}` 最終検証\n{fb.discord_summary}")
+            except Exception as exc:
+                log(f"verification summary post failed: {exc!r}")
+            if res.passed:
+                note = f"[最終検証 PASS] ループ `{lp.loop_id}` は検証コマンドを通過しました。完了報告してください。"
+            else:
+                fixes = sum(1 for t in lp.backlog if t.task_id.startswith("vfix"))
+                if fixes < max(1, int(cfg.loop.max_retries)):
+                    tid = f"vfix{fixes + 1}"
+                    self.loops.add_tasks(lp.loop_id, [{"task_id": tid, "title": "最終検証の修正", "prompt": fb.agent_prompt}])
+                    self.schedule_loop_tick(force=True)
+                    note = (f"[最終検証 FAIL] ループ `{lp.loop_id}` はまだ完了ではありません。"
+                            f"修正タスク `{tid}` を自動投入して再開しました。\n{fb.agent_prompt}")
+                else:
+                    self.loops.set_status(lp.loop_id, "tripped", reason="final verification failed")
+                    note = (f"[最終検証 FAIL] ループ `{lp.loop_id}` は修正上限に達したため停止しました。"
+                            f"オーナーへ状況を報告してください。\n{fb.agent_prompt}")
+            m["gate"] = {"passed": res.passed}
+            m["gate_note"] = note
+            self._mark_gate(room.cid, m)
+        for m in outbox:
+            if m.get("kind") == "completed" and m.get("gate_note"):
+                notes.append(str(m["gate_note"]))
+        return "\n\n".join(notes)
+
+    def _mark_gate(self, cid: str, msg: dict[str, Any]) -> None:
+        """Persist the gate verdict so a retried delivery never re-runs verification / re-adds fixes."""
+
+        def _upd(s: dict[str, Any]) -> None:
+            for m in (s["pending_delivery"].get(cid) or {}).get("outbox") or []:
+                if m.get("id") == msg.get("id"):
+                    m["gate"], m["gate_note"] = msg.get("gate"), msg.get("gate_note")
+
+        self.update_state(_upd)
+
+    def _dispatch_notifications(self, room: Room) -> bool:
+        cid = room.cid
+        jobs, outbox = self._collect_notifications(room)
+        if not jobs and not outbox:
+            return False
+        with self.active_lock:
+            if cid in self.active_rooms:
+                return False
+            self.active_rooms[cid] = {"where": room.name, "since": time.time()}
+        self.pool.submit(self._process_room, room, [], jobs, outbox)
+        return True
+
     def poll_once(self) -> int:
+        self.schedule_loop_tick()  # non-blocking: runs on loop_pool, never delays Discord polling
         dispatched = 0
         rooms = self._collect_rooms()
         for room in rooms:
@@ -1368,30 +2006,19 @@ class DevBridge:
                 dispatched += 1
                 continue
 
-            finished_jobs = claim_unnotified_jobs(cid)
-            if finished_jobs:
-                with self.active_lock:
-                    self.active_rooms[cid] = {"where": room.name, "since": time.time()}
-                self.pool.submit(self._process_room, room, [], finished_jobs)
+            if self._dispatch_notifications(room):
                 dispatched += 1
         return dispatched
 
     def ensure_layout(self) -> dict[str, Any]:
-        self.layout = setup_guild_layout(
-            self.discord,
-            self.guild_id,
-            self.dev_channel_id,
-            project_name=self.project_name,
-            global_root=str(self.global_root),
-            server_label=self.prompt_cfg.server_label,
-        )
+        self.layout = setup_guild_layout(self.discord, self.guild_id, self.dev_channel_id, cfg=self.cfg)
         self.refresh_dashboard(force=True)
         return self.layout
 
     def serve(self) -> int:
         ensure_state_dir()
         if STOP_FILE.exists():
-            log(f"{STOP_FILE} exists -> exiting cleanly")
+            log(".state/bridge.stop exists -> exiting cleanly")
             return 0
 
         me = self.discord.get_me()
@@ -1416,7 +2043,7 @@ class DevBridge:
             while not self.stop_requested.is_set():
                 touch_alive()
                 if STOP_FILE.exists():
-                    log(f"{STOP_FILE} detected -> stopping")
+                    log(".state/bridge.stop detected -> stopping")
                     break
                 if self.restart_requested.is_set():
                     with self.active_lock:
@@ -1434,6 +2061,7 @@ class DevBridge:
             log("Interrupted by user")
         finally:
             gw.stop()
+            self.loop_pool.shutdown(wait=False)
             self.pool.shutdown(wait=True)
             self.discord.close()
         return 0
@@ -1450,8 +2078,6 @@ def cmd_check(env: dict[str, str]) -> int:
         if not val:
             ok = False
 
-    print(f"  DEVBRIDGE_WORKSPACE_ROOT: {env_path(env, 'DEVBRIDGE_WORKSPACE_ROOT', ROOT)}")
-    print(f"  State dir: {STATE_DIR}")
     exe = find_agy(env.get("AGY_EXE"))
     print(f"  agy CLI: {exe or 'MISSING'}")
     if not exe:
@@ -1479,17 +2105,57 @@ def cmd_check(env: dict[str, str]) -> int:
     return 0 if ok else 1
 
 
+def _board_report(name: str, text: str) -> list[str]:
+    widths = [display_width(ln) for ln in text.splitlines()] or [0]
+    over = [i + 1 for i, w in enumerate(widths) if w > 48]
+    ok = len(text) <= 1950 and not over
+    return [
+        f"=== {name} ===",
+        text,
+        f"--- {name}: {len(text)} chars (limit 1950) · max width {max(widths)} cols (limit 48)"
+        f" · {len(widths)} lines · {'OK' if ok else 'NG lines=' + str(over)}",
+        "",
+    ]
+
+
+def cmd_status_preview(env: dict[str, str], *, offline: bool = False) -> int:
+    """Render both #status boards without posting anything to Discord."""
+    stub = dict(env)
+    for k, v in (("DISCORD_BOT_TOKEN", "preview"), ("DISCORD_GUILD_ID", "0"), ("DISCORD_DEV_CHANNEL_ID", "0"), ("DISCORD_OWNER_ID", "0")):
+        stub.setdefault(k, v)
+        if not stub[k]:
+            stub[k] = v
+    has_token = bool((env.get("DISCORD_BOT_TOKEN") or "").strip())
+    bridge = DevBridge(stub)
+    try:
+        threads = None if (has_token and not offline) else []
+        b1, b2 = bridge.build_status_boards(allow_network=not offline, threads=threads)
+    finally:
+        bridge.discord.close()
+    out = _board_report("Board 1: SYSTEM STATUS", b1) + _board_report("Board 2: AI QUOTA & LINEAR PACE", b2)
+    if threads == []:
+        out.append("(threads: Discord 未接続のため 0 件表示)")
+    print("\n".join(out))
+    ok = all(len(b) <= 1950 and max(display_width(x) for x in b.splitlines()) <= 48 for b in (b1, b2))
+    return 0 if ok else 1
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="Discord <-> agy smartphone dev bridge")
-    parser.add_argument("command", choices=["setup", "serve", "once", "check", "usage", "reset"])
+    parser.add_argument(
+        "command",
+        choices=["setup", "serve", "once", "check", "usage", "reset", "status-preview", "status-refresh"],
+    )
+    parser.add_argument("--offline", action="store_true", help="status-preview: skip network fetches (cache only)")
     args = parser.parse_args()
 
     env = load_env()
-    export_env(env)
+    if args.command == "status-preview":
+        return cmd_status_preview(env, offline=args.offline)
     if args.command == "check":
         return cmd_check(env)
     if args.command == "usage":
@@ -1509,8 +2175,15 @@ def main() -> int:
         print("Discord server layout ready:", layout.get("channels"))
         bridge.discord.close()
         return 0
+    if args.command == "status-refresh":
+        bridge.refresh_dashboard(force=True)
+        print("status boards refreshed:", bridge.layout.get("dashboard_msg_id"), bridge.layout.get("quota_msg_id"))
+        bridge.discord.close()
+        return 0
     if args.command == "once":
+        bridge.run_loop_tick()
         bridge.poll_once()
+        bridge.loop_pool.shutdown(wait=True)
         bridge.pool.shutdown(wait=True)
         bridge.discord.close()
         return 0

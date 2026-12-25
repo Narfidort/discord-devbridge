@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# devbridge-approval: human approval gate CLI (owner shell only; refuses inside agent runs).
+#
+# Symlink onto PATH if you like, e.g.: sudo ln -s "$(pwd)/bin/devbridge-approval" /usr/local/bin/devbridge-approval
+set -euo pipefail
+src="${BASH_SOURCE[0]}"
+while [ -L "$src" ]; do
+  dir="$(cd -P "$(dirname "$src")" && pwd)"
+  src="$(readlink "$src")"
+  [[ "$src" != /* ]] && src="$dir/$src"
+done
+# shellcheck source=_devbridge-exec.sh
+. "$(cd -P "$(dirname "$src")" && pwd)/_devbridge-exec.sh"
+devbridge_exec devbridge.approval "$@"

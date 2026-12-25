@@ -4,45 +4,23 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-
-
-def _bootstrap_env() -> None:
-    """Expose DEVBRIDGE_* keys from .env to os.environ before module-level settings are read.
-
-    Real environment variables always win (setdefault). Only DEVBRIDGE_* keys are exported, so
-    secrets such as DISCORD_BOT_TOKEN never leak into child processes via this path.
-    """
-    env_file = Path(os.environ.get("DEVBRIDGE_ENV_FILE") or (ROOT / ".env")).expanduser()
-    try:
-        lines = env_file.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return
-    for raw in lines:
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, val = (x.strip() for x in line.split("=", 1))
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-            val = val[1:-1]
-        if key.startswith("DEVBRIDGE_") and val:
-            os.environ.setdefault(key, val)
-
-
-_bootstrap_env()
-# Runtime state (sessions, logs, caches). Override with DEVBRIDGE_STATE_DIR.
-STATE_DIR = Path(os.environ.get("DEVBRIDGE_STATE_DIR") or (ROOT / ".state")).expanduser()
+STATE_DIR = Path(os.environ.get("DEVBRIDGE_STATE_DIR") or (ROOT / ".state"))
 LOG_FILE = STATE_DIR / "bridge.log"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-# Keys from os.environ that are merged on top of .env values.
-ENV_PREFIXES = ("DISCORD_", "AGY_", "DEVBRIDGE_", "FALLBACK_")
+JST = timezone(timedelta(hours=9))
+# Default project workspace (see `devbridge/config.py` InstanceConfig.default_workspace
+# for the harness.toml-driven equivalent; this module stays dependency-free, so it reads
+# the documented env var directly instead of importing config.py).
+DEFAULT_WORKSPACE_ROOT = Path(os.environ.get("DEVBRIDGE_WORKSPACE_ROOT") or ROOT)
 
 _LOG_LOCK = threading.Lock()
 
@@ -53,11 +31,11 @@ def ensure_state_dir() -> Path:
 
 
 def load_env(path: Path | None = None) -> dict[str, str]:
-    """Load key=value pairs from .env (os.environ takes precedence for known prefixes)."""
-    env_file = path or Path(os.environ.get("DEVBRIDGE_ENV_FILE") or (ROOT / ".env")).expanduser()
+    """Load key=value pairs from .env (non-destructive: os.environ takes precedence)."""
+    env_path = path or (ROOT / ".env")
     values: dict[str, str] = {}
-    if env_file.exists():
-        for raw_line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+    if env_path.exists():
+        for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
@@ -67,24 +45,25 @@ def load_env(path: Path | None = None) -> dict[str, str]:
             if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
                 val = val[1:-1]
             values[key] = val
+    # Merge os.environ on top (allowing explicit env overrides)
     merged = dict(values)
     for k, v in os.environ.items():
-        if k in merged or k.startswith(ENV_PREFIXES):
+        if k in merged or k.startswith(("DISCORD_", "AGY_", "DEVBRIDGE_")):
             if v:
                 merged[k] = v
     return merged
 
 
-def export_env(env: dict[str, str]) -> None:
-    """Expose DEVBRIDGE_* settings to child processes (agy, hooks, bg-task)."""
-    for k, v in env.items():
-        if k.startswith("DEVBRIDGE_") and v and k not in os.environ:
-            os.environ[k] = v
+def display_width(text: str) -> int:
+    """Monospace display width (CJK / fullwidth = 2 columns) for smartphone layout checks."""
+    import unicodedata
 
-
-def env_path(env: dict[str, str], key: str, default: Path) -> Path:
-    raw = (env.get(key) or "").strip()
-    return Path(raw).expanduser() if raw else default
+    w = 0
+    for ch in text:
+        if unicodedata.combining(ch):
+            continue
+        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return w
 
 
 def atomic_write(path: Path, text: str) -> None:

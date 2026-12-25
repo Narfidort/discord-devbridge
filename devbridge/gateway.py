@@ -1,16 +1,13 @@
 """Discord Gateway listener: online presence + instant wake on new messages.
 
-The gateway connection subscribes only to GUILD_MESSAGES (1 << 9) and is used as a
-wake-up signal; message bodies are fetched via REST. Note that Discord also blanks
-`content` in REST responses for bots without the privileged MESSAGE_CONTENT intent,
-so enable "Message Content Intent" in the Developer Portal.
+Uses only GUILD_MESSAGES (1 << 9), which is NOT a privileged intent.
+Actual message bodies are fetched via REST when woken up, so MESSAGE_CONTENT
+intent is not required (though enabling it in the portal also works fine).
 """
 from __future__ import annotations
 
 import asyncio
 import json
-import os
-import platform
 import random
 import threading
 import time
@@ -23,7 +20,6 @@ from .common import log
 GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
 INTENTS = 1 << 9  # GUILD_MESSAGES (non-privileged)
 REFRESH_SEC = 30.0
-PRESENCE_NAME = os.environ.get("DEVBRIDGE_PRESENCE_NAME") or "devbridge"
 
 
 class GatewayWatcher:
@@ -54,7 +50,7 @@ class GatewayWatcher:
                 "since": 0,
                 "afk": False,
                 "status": status,
-                "activities": [{"name": PRESENCE_NAME, "type": 4, "state": text[:128]}],
+                "activities": [{"name": "nv devbridge", "type": 4, "state": text[:128]}],
             },
         }
 
@@ -81,11 +77,7 @@ class GatewayWatcher:
                 "d": {
                     "token": self.token,
                     "intents": INTENTS,
-                    "properties": {
-                        "os": platform.system().lower() or "linux",
-                        "browser": "discord-devbridge",
-                        "device": "discord-devbridge",
-                    },
+                    "properties": {"os": "linux", "browser": "nv-devbridge", "device": "nv"},
                     "presence": self._presence_payload(status, text)["d"],
                 },
             }

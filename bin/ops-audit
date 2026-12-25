@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# ops-audit: structured audit log (summary [--hours N] / query ...).
+#
+# Symlink onto PATH if you like, e.g.: sudo ln -s "$(pwd)/bin/ops-audit" /usr/local/bin/ops-audit
+set -euo pipefail
+src="${BASH_SOURCE[0]}"
+while [ -L "$src" ]; do
+  dir="$(cd -P "$(dirname "$src")" && pwd)"
+  src="$(readlink "$src")"
+  [[ "$src" != /* ]] && src="$dir/$src"
+done
+# shellcheck source=_devbridge-exec.sh
+. "$(cd -P "$(dirname "$src")" && pwd)/_devbridge-exec.sh"
+if [ "$#" -eq 0 ]; then set -- summary; fi
+devbridge_exec devbridge.audit "$@"

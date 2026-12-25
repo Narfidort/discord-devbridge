@@ -71,7 +71,7 @@ class DiscordClient:
             base_url=API_BASE,
             headers={
                 "Authorization": f"Bot {token}",
-                "User-Agent": "DiscordBot (discord-devbridge, 1.0)",
+                "User-Agent": "NvDevBridge/1.0",
             },
             timeout=timeout,
         )
@@ -242,11 +242,13 @@ class DiscordClient:
             json={"content": clipped},
         )
 
-    def delete_message(self, channel_id: str, message_id: str) -> None:
+    def delete_message(self, channel_id: str, message_id: str) -> bool:
+        """Delete a message (used to clean up progress cards / obsolete dashboard posts)."""
         try:
             self._request("DELETE", f"/channels/{channel_id}/messages/{message_id}")
+            return True
         except Exception:
-            pass
+            return False
 
     def download_attachment(self, url: str, dest: Path, max_bytes: int = 20 * 1024 * 1024) -> Path | None:
         dest.parent.mkdir(parents=True, exist_ok=True)
