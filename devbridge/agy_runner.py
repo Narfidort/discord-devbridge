@@ -249,7 +249,7 @@ def run_agy(
         return AgyResult(
             text=None,
             conversation_id=conversation_id,
-            error="agy CLI が見つかりません。nv 上で `irm https://antigravity.google/cli/install.ps1 | iex` を実行してください。",
+            error="agy CLI が見つかりません。ホスト上で Antigravity CLI をインストールしてください。",
         )
 
     effective_prompt = prompt
@@ -438,7 +438,7 @@ def run_agy(
         return AgyResult(
             text=None,
             conversation_id=cid,
-            error="agy のログインが切れています。nv 上で `agy` を対話起動して再ログインしてください。",
+            error="agy のログインが切れています。ホスト上で `agy` を対話起動して再ログインしてください。",
         )
 
     if proc_holder is not None and proc_holder.get("aborted"):

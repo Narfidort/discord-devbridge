@@ -50,7 +50,7 @@ class GatewayWatcher:
                 "since": 0,
                 "afk": False,
                 "status": status,
-                "activities": [{"name": "nv devbridge", "type": 4, "state": text[:128]}],
+                "activities": [{"name": "devbridge", "type": 4, "state": text[:128]}],
             },
         }
 
@@ -77,7 +77,7 @@ class GatewayWatcher:
                 "d": {
                     "token": self.token,
                     "intents": INTENTS,
-                    "properties": {"os": "linux", "browser": "nv-devbridge", "device": "nv"},
+                    "properties": {"os": "linux", "browser": "devbridge", "device": "devbridge"},
                     "presence": self._presence_payload(status, text)["d"],
                 },
             }

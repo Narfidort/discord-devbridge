@@ -116,7 +116,7 @@ def test_cli_submit_list_resolve(tmp_path):
     env.update({
         "DEVBRIDGE_REQUESTS_FILE": str(tmp_path / "requests.json"),
         "DEVBRIDGE_STATE_DIR": str(tmp_path / "state"),
-        "DEVBRIDGE_CHANNEL_ID": PROJ_A_CH, "DEVBRIDGE_CHANNEL_NAME": "#alpha-main",
+        "DEVBRIDGE_CHANNEL_ID": PROJ_A_CH, "DEVBRIDGE_CHANNEL_NAME": "#proj-a-main",
         "PYTHONPATH": str(root),
     })
 
