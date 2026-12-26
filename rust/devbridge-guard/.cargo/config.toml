@@ -1,0 +1,6 @@
+# Fully static binary on glibc hosts (the guard never uses NSS: `~user` is resolved from /etc/passwd).
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+crt-static"]

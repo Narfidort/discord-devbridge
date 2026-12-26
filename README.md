@@ -118,6 +118,8 @@ flowchart LR
   を自動切替
 - **ガードレール**: オーナー ID 以外の発言は無視、`AGENTS.md` と安全ルールをシステムプロンプトに
   注入、`agy_hook.py` で所有権・承認・高位権限コマンドをハードに制限
+- **オプショナル Rust ガード**: 同じフック判定を静的バイナリ `devbridge-guard` に置き換え可能
+  （Python 版と判定・メッセージ・状態ファイルが完全一致、起動レイテンシ 1/18〜1/90）
 - **自己リロード**: エージェントが `devbridge/` を編集すると構文チェック後に自動再起動
 
 ---
@@ -161,6 +163,35 @@ sudo ln -s "$(pwd)/bin/bg-task" /usr/local/bin/bg-task
 ```bash
 uv run pytest
 ```
+
+---
+
+## オプション: Rust 製ガード（`devbridge-guard`）
+
+`rust/devbridge-guard` は `agy_hook.py`（＋ `ownership` / `approval` / `audit` のフック判定部）を
+移植した **任意導入** の静的バイナリです。Python 版はそのまま残り、使わない場合は何も変わりません。
+
+- 判定順序・拒否メッセージ・`approvals.json` の消費（`flock` + 原子的置換）・`audit.jsonl`
+  （マスキング・ローテーション）・`agy-hook.log` まで Python 版と一致
+  （`tests/test_guard_parity.py` が両方を同じ状態で実行して突き合わせ）
+- 1 回あたり約 0.5〜2.5 ms（Python 版は約 45 ms）。依存は `serde_json` / `regex` / `libc` のみ
+
+```bash
+# Rust が無ければ: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+cd rust/devbridge-guard && cargo build --release   # -> target/release/devbridge-guard
+cd ../.. && uv run pytest tests/test_guard_parity.py
+```
+
+`agy` の hooks 設定のコマンドを差し替えるだけで切り替わります（戻すときは元の `python3 ...` に戻す）:
+
+```json
+{ "type": "command", "command": "/opt/discord-devbridge/rust/devbridge-guard/target/release/devbridge-guard", "timeout": 10 }
+```
+
+状態ファイルの場所は Python 版と同じ環境変数（`DEVBRIDGE_STATE_DIR` など）で決まります。
+バイナリをリポジトリ外へコピーする場合は `DEVBRIDGE_ROOT=<repo>` も渡してください
+（未指定時は実行ファイルの上位から `devbridge/agy_hook.py` / `ownership.json` / `.state/` を探し、
+見つからなければカレントディレクトリ）。
 
 ---
 

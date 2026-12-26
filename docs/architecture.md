@@ -66,6 +66,7 @@ flowchart LR
 `agy_hook.py` だけは agy の `python3`（ブリッジの venv 外）から呼ばれるため、
 `devbridge/ownership.py` / `approval.py` / `audit.py` は **標準ライブラリのみ** で動作します
 （`httpx` / `websockets` に依存しません）。
+同じ判定を静的バイナリにした任意導入の Rust ガード（`rust/devbridge-guard`）もあります（§9）。
 
 ## 2. モジュールマップ
 
@@ -85,6 +86,7 @@ flowchart LR
 | `devbridge/requests_queue.py` | `ops-req`（ドメイン間の変更依頼＝通達） |
 | `devbridge/locks.py` | `ops-lock`（TTL 付き排他ロック） |
 | `devbridge/agy_hook.py` | agy の PreToolUse フック。上記モジュールを呼び出して実際に許可/拒否する実行点 |
+| `rust/devbridge-guard/` | （任意）`agy_hook.py` と完全互換の Rust 製静的バイナリ版フック（§9） |
 | `devbridge/discord_api.py` | 最小限の Discord REST クライアント |
 | `devbridge/gateway.py` | Gateway 接続（新着メッセージでの即時 wake） |
 | `devbridge/layout.py` | Discord サーバのカテゴリ/チャンネル整備、ダッシュボード投稿 |
@@ -390,7 +392,41 @@ flowchart LR
 
 ---
 
-## 9. まとめ
+## 9. オプショナル Rust ガード（`rust/devbridge-guard`）
+
+`agy_hook.py` はツール呼び出しのたびに `python3` を起動するため 1 回あたり約 45 ms かかります。
+`devbridge-guard` はフック判定部（`agy_hook.py` と、`ownership.py` / `approval.py` / `audit.py`
+のうちフックが使う部分）を Rust に移植した静的バイナリで、約 0.5〜2.5 ms で同じ結果を返します。
+導入は任意で、Python 版はそのまま正本として残ります。
+
+- **互換性**: stdin/stdout の形式、環境変数（`DEVBRIDGE_ROOT` / `DEVBRIDGE_OWNERSHIP_FILE` /
+  `DEVBRIDGE_STATE_DIR` / `DEVBRIDGE_LOCKS_FILE` / `DEVBRIDGE_APPROVALS_FILE` / `DEVBRIDGE_AUDIT_FILE` /
+  `DEVBRIDGE_AUDIT_MAX_BYTES` / `DEVBRIDGE_GLOBAL_CHANNEL_ID` / `DEVBRIDGE_CHANNEL_ID` /
+  `DEVBRIDGE_PARENT_CHANNEL_ID` / `DEVBRIDGE_CHANNEL_NAME` / `DEVBRIDGE_DOMAIN`）、判定順序、
+  拒否メッセージ、状態ファイルの書式（`approvals.json` は `flock` + `0600` 原子的置換、
+  `audit.jsonl` は `flock` + ローテーション + マスキング）まで Python 版と一致させています
+- **Python 意味論の再現**: `os.path.realpath`（存在しないパス・symlink ループ含む）、`shlex.split`、
+  `str()` / `float()` / `int()` 変換、`json.dumps` の出力書式、`re.IGNORECASE` の `ı`/`ſ`/`K` の扱い、
+  `regex` クレートに無い先読み `crontab\s+(?!-l\b)` は個別ロジックで再現
+- **パリティ QA**: `tests/test_guard_parity.py` が全シナリオ（所有権・トラバーサル・symlink・ロック・
+  高位権限・eco・承認の消費/期限切れ/取消/all-or-nothing・ガバナンス・マスキング・壊れた状態）と
+  ランダム生成したコマンド/パスを両実装で実行し、stdout と状態ファイルの完全一致を検証します
+  （バイナリ未ビルド時は skip）
+- **意図的な差分**: Python 版が例外で落ちる入力（パスに NUL 文字、`toolCall` が object 以外、
+  `neon-mode.json` が object 以外）では、Rust 版は落ちずに安全側（NUL は拒否、それ以外は
+  `{}` / normal モード）で応答します。`~user` は NSS を使わず `/etc/passwd` から解決します
+
+ビルドと切り替え:
+
+```bash
+cd rust/devbridge-guard && cargo build --release
+# hooks.json の command を target/release/devbridge-guard に差し替える（戻すときは python3 ... に戻す）
+python3 scripts/bench_guard.py -n 50   # Python 版とのレイテンシ比較
+```
+
+---
+
+## 10. まとめ
 
 - **書き込み可否**は `ownership.json` が正本の所有権モデルで判定（§3）
 - **拒否を一時的に解除**したい場合は、依頼元ドメインが `ops-req` で依頼し、
@@ -398,4 +434,5 @@ flowchart LR
 - **完了報告は信用せず**、`verifier.py` が決定論的に再検証してから完了扱いにする（§5）
 - **並列作業は Persistent Work Loop** が目標達成まで維持し、枠切れでも自動再開する（§6）
 - **すべてのガバナンスイベント**は秘密情報マスキング付きで監査ログに残る（§7）
+- フック判定は任意で **Rust 製静的バイナリ**（`devbridge-guard`）に置き換え可能（§9）
 - **AI プランの違い**は `harness.toml` のプロバイダ定義だけで吸収し、コードは変更しない（§8）
